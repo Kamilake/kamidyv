@@ -322,7 +322,9 @@ session ends the run.
 - `--max-width <PX>`: maximum encoded screen width in pixels (default `1280`).
   Raise it when Skydive misreads small text or misses small controls. In live
   tests on 2026-12-28 with a 3440x1440 monitor, the default endpoint accepted
-  `2560` and closed the session right after connecting at `3440`.
+  `3136` (3136x1312) and closed the session right after connecting at `3152`
+  (3152x1320) and above. The limit may depend on the whole frame size, so a
+  taller monitor may need a smaller width.
   `0` removes this cap, values below `16` count as `16`, and the H.264 level
   and encoder limits apply either way. Pointer commands address pixels of the
   encoded picture, and `opendyv` moves the pointer to the desktop point under them.
