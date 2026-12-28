@@ -455,7 +455,9 @@ impl From<ReasoningEffortArg> for ReasoningEffort {
 
 #[derive(Debug, Subcommand)]
 enum AuthAction {
+    #[command(about = "Show the current ChatGPT sign-in status")]
     Status,
+    #[command(about = "Sign in with ChatGPT in your browser and save Codex auth.json (no Codex CLI required)")]
     Login,
 }
 
@@ -849,10 +851,9 @@ fn evaluate_doctor_auth(
                 AuthError::TokenExpired(_) => {
                     ("OAuth token expired".into(), vec!["Re-authenticate: opendyv auth login (or codex login)".into()])
                 }
-                AuthError::CodexNotFound => (
-                    "Codex CLI not found".into(),
-                    vec!["Install the codex CLI or set CODEX_CLI_PATH, then run: opendyv auth login".into()],
-                ),
+                AuthError::CodexNotFound => {
+                    ("Codex CLI not found".into(), vec!["Sign in directly with ChatGPT: opendyv auth login".into()])
+                }
                 AuthError::NotSignedIn(_) if auth_file_missing && codex_cli_found => (
                     "Not signed in locally (no auth.json found; codex CLI detected)".into(),
                     vec![

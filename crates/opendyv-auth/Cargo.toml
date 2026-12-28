@@ -9,13 +9,21 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 directories.workspace = true
+oauth2 = { version = "5", default-features = false }
 opendyv-protocol = { path = "../opendyv-protocol" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+webbrowser = "1"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["form", "json"] }

@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use crate::{AuthError, Credentials};
 
 /// Default leeway before JWT `exp` during which a token is treated as near-expiry
-/// and proactively refreshed through `codex app-server`.
+/// and proactively refreshed.
 pub const DEFAULT_EXPIRY_LEEWAY: Duration = Duration::from_secs(300);
 
 const MAX_JWT_BYTES: usize = 64 * 1024;
@@ -363,7 +363,7 @@ pub fn inspect_token_freshness_at(token: &str, now_unix: i64, leeway: Duration) 
 
 /// Resolves Skydive/ChatGPT credentials, rejecting legacy MYDIVE overrides before Codex fallback.
 /// 1. `OPENDYV_ACCESS_TOKEN` (+ optional `OPENDYV_ACCOUNT_ID`)
-/// 2. `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (triggering `codex app-server` refresh when expired/near-expiry)
+/// 2. `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (refreshing when expired/near-expiry)
 /// 3. `codex app-server` JSON-RPC (`account/read` and `getAuthStatus`)
 pub async fn resolve_credentials() -> Result<Credentials, AuthError> {
     resolve_with(|key| std::env::var_os(key), resolve_from_codex()).await
@@ -401,7 +401,13 @@ async fn resolve_from_codex() -> Result<Credentials, AuthError> {
         move |refresh_token, refresh_ctx, lock| {
             let auth_path = auth_path_for_rpc.clone();
             async move {
-                let codex_bin = locate_codex_cli().ok_or(AuthError::CodexNotFound)?;
+                let Some(codex_bin) = locate_codex_cli() else {
+                    let (Some(path), Some(ctx)) = (auth_path.as_deref(), refresh_ctx.as_ref()) else {
+                        return Err(AuthError::NotSignedIn("No usable local ChatGPT credentials.".into()));
+                    };
+                    let (credentials, identity) = login::refresh(path, ctx, login::TOKEN_URL).await?;
+                    return Ok((credentials, identity, lock));
+                };
                 query_codex_app_server(
                     &codex_bin,
                     auth_path.as_deref(),
@@ -914,7 +920,7 @@ where
                 warn!(
                     path = %path.display(),
                     freshness = %freshness,
-                    "Access token in auth.json requires refresh; requesting refresh via codex app-server"
+                    "Access token in auth.json requires refresh"
                 );
                 let ctx = RefreshContext { original_token: creds.access_token.clone(), identity };
                 let lock = match acquire_refresh_lock(Some(path), Some(&ctx), &now_unix, leeway, lock_timeout).await {
@@ -1071,9 +1077,7 @@ fn refresh_failed_error(initial: &TokenFreshness, err: AuthError) -> AuthError {
         AuthError::Io(io_err) => format!("I/O error ({:?})", io_err.kind()),
         _ => "unexpected error".to_string(),
     };
-    AuthError::TokenExpired(format!(
-        "ChatGPT/Codex access token {state} and automatic refresh via `codex app-server` failed ({detail})."
-    ))
+    AuthError::TokenExpired(format!("ChatGPT/Codex access token {state} and automatic refresh failed ({detail})."))
 }
 
 pub fn codex_home_dir() -> Option<PathBuf> {
@@ -1769,20 +1773,11 @@ fn read_disk_candidate(auth_path: Option<&Path>, codex_bin: &Path) -> Option<(Cr
     Some((Credentials { source: AuthSource::CodexAppServer(codex_bin.to_path_buf()), ..creds }, identity))
 }
 
-/// Launches `codex login` interactively so the user can sign in with ChatGPT on Linux/Windows/macOS.
+mod login;
+
 pub async fn start_codex_login() -> Result<(), AuthError> {
-    let codex_bin = locate_codex_cli().ok_or(AuthError::CodexNotFound)?;
-    let status = Command::new(&codex_bin)
-        .arg("login")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await?;
-    if !status.success() {
-        return Err(AuthError::NotSignedIn(format!("codex login exited with status {status}")));
-    }
-    Ok(())
+    let home = codex_home_dir().ok_or_else(|| AuthError::NotSignedIn("Could not locate CODEX_HOME.".into()))?;
+    login::run(&home).await
 }
 
 async fn send_json_line(stdin: &mut tokio::process::ChildStdin, v: &Value) -> Result<(), AuthError> {
@@ -1860,7 +1855,7 @@ mod tests {
         format!("{header_b64}.{payload_b64}.synthetic_sig_marker")
     }
 
-    fn make_jwt_for_identity(exp: i64, account_id: Option<&str>, user_id: &str) -> String {
+    pub(super) fn make_jwt_for_identity(exp: i64, account_id: Option<&str>, user_id: &str) -> String {
         let mut payload = json!({
             "exp": exp,
             "sub": user_id,

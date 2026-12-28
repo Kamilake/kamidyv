@@ -272,7 +272,7 @@ input backend is missing.
 opendyv doctor
 ```
 
-Check your ChatGPT/Codex sign-in, or sign in through the Codex CLI. See
+Check your ChatGPT sign-in, or sign in through a browser without the Codex CLI. See
 [Authentication](authentication.md) for where credentials come from.
 
 ```sh

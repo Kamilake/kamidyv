@@ -1,7 +1,7 @@
 # Authentication
 
-`opendyv` authenticates using the same ChatGPT/Codex OAuth session used by the
-Codex CLI.
+`opendyv` can sign in with ChatGPT without installing the Codex CLI. It shares
+the standard Codex file-based OAuth session.
 
 ## Credential resolution order
 
@@ -11,8 +11,10 @@ Codex CLI.
    `OPENDYV_ACCOUNT_ID`). Blank or whitespace-only values are ignored.
 2. **Codex auth file**: `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, or
    `~/.codex/auth.json`. `opendyv` inspects the JWT expiry claim and triggers a
-   locked refresh through `codex app-server` when the token is expired or near
-   expiry.
+  locked refresh when the token is expired or near expiry. If the Codex CLI
+  is installed it uses `codex app-server`; otherwise it exchanges the file's
+  refresh token directly with OpenAI and updates the file after checking the
+  user, workspace and original file contents.
 3. **Codex app-server JSON-RPC**: spawns `codex app-server` and queries
    `account/read`. If `account/read` reports a non-ChatGPT account (such as an
    API key), `opendyv` stops with an error. When it returns no token without
@@ -71,11 +73,22 @@ Check your current authentication source and account ID:
 opendyv auth status
 ```
 
-Start an interactive login flow via the Codex CLI:
+Start an interactive browser login:
 
 ```sh
 opendyv auth login
 ```
+
+Open the printed URL manually if the browser doesn't open. Complete sign-in
+on the same machine. The OAuth callback listens on `127.0.0.1:1455` (or
+`1457` if busy) for up to 15 minutes. Only sign in from a link you initiated.
+
+Successful login replaces `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`,
+`%USERPROFILE%\.codex\auth.json` on Windows). It stores the ChatGPT tokens and
+account ID in plaintext, not the OS keyring. Keep the directory private. Use a
+separate `CODEX_HOME` to keep an existing login. A symlinked file or one with
+additional saved sessions will not be replaced. `OPENDYV_ACCESS_TOKEN` still
+takes priority over the saved login.
 
 ## Checking your Skydive access
 

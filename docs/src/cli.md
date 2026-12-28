@@ -261,8 +261,9 @@ whatever it reports, so it never changes `readiness`.
 
 - `opendyv auth` / `opendyv auth status`: report whether credentials resolve,
   their source, and the account ID (if present). Never prints the access token.
-- `opendyv auth login`: run the Codex CLI login flow and then print the
-  resulting auth status.
+- `opendyv auth login`: sign in with ChatGPT in a browser, save the standard
+  [Codex auth file](authentication.md#commands), and print the resulting auth
+  status. No Codex CLI is required.
 
 ### `opendyv probe`
 
