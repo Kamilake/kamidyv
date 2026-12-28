@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.1](https://github.com/OttoOps/opendyv/compare/v0.47.0...v0.47.1) - 2026-12-28
+
+### Fixed
+
+- force NACK on oversized confirm shutdown
+- report approved Skydive confirmations
+- distinguish bootstrap and offer size errors
+
 ## [0.47.0](https://github.com/OttoOps/opendyv/compare/v0.46.0...v0.47.0) - 2026-12-27
 
 ### Added
