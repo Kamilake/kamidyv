@@ -1167,9 +1167,9 @@ timeout. There's no separate STOP window. Send
 task. Closing stdin stops the session and exits the server after cleanup.
 
 Text that Skydive writes with `ink` also ends the task. Once Skydive has been
-quiet for three seconds after writing, the task returns `replied`. More text
-restarts the three seconds, and any other action except `wait` and `sleep`
-cancels them. Drawings without text don't count. The text can be a result, a
+quiet for 1.5 seconds after writing, the task returns `replied`. More text
+restarts the timer, and any other action except `wait` and `sleep`
+cancels it. Drawings without text don't count. The text can be a result, a
 question or a problem, so read `ink_text` before you decide what to do next.
 
 Skydive doesn't always send `task.finish`, so a task that writes nothing can

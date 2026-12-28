@@ -35,7 +35,7 @@ const MAX_STEP_FAILURES: usize = 8;
 const MAX_APPROVALS: usize = 32;
 const MAX_REPORT_CHARS: usize = 500;
 /// Long enough for a reply that arrives as several ink commands.
-const REPLY_QUIET: Duration = Duration::from_secs(3);
+const REPLY_QUIET: Duration = Duration::from_millis(1_500);
 
 fn tools() -> Value {
     let none = json!({"type":"object","properties":{},"additionalProperties":false});
@@ -1747,12 +1747,12 @@ mod tests {
             write(&hooks, None);
             quiet(&mut shutdown, 10).await;
             write(&hooks, Some("Opening Calculator"));
-            quiet(&mut shutdown, 2).await;
+            quiet(&mut shutdown, 1).await;
             act(&hooks, CommandKind::Click);
             done(&hooks, CommandKind::Click);
             quiet(&mut shutdown, 10).await;
             write(&hooks, Some("1 + 1 = 2"));
-            quiet(&mut shutdown, 2).await;
+            quiet(&mut shutdown, 1).await;
             write(&hooks, Some("Which file next?"));
             act(&hooks, CommandKind::Wait);
             shutdown.await;
@@ -1763,7 +1763,7 @@ mod tests {
         assert_eq!(data["outcome"], "replied", "{result}");
         assert_eq!(result["isError"], false);
         assert_eq!(data["ink_text"], json!(["Opening Calculator", "1 + 1 = 2", "Which file next?"]));
-        assert!(elapsed >= Duration::from_secs(27) && elapsed < Duration::from_secs(28), "{elapsed:?}");
+        assert!((23_500..23_600).contains(&elapsed.as_millis()), "{elapsed:?}");
     }
 
     #[tokio::test]
