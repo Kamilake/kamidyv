@@ -9,6 +9,7 @@ pub mod lens;
 mod linux_evdev;
 pub mod linux_probe;
 pub mod overlay;
+mod pause_keys;
 #[cfg(target_os = "linux")]
 mod perfuncted;
 pub mod privacy;
@@ -60,6 +61,7 @@ pub use overlay::{
     OverlayOutcome, OverlayState, SELECT_TIMEOUT, SELECTING_LABEL, ScreenSelector, Selection, ZoneBorder,
     probe_desktop_annotations, probe_screen_mask_tools, screen_selection,
 };
+pub use pause_keys::PauseKeys;
 pub use privacy::{
     ActiveReveal, AppDecision, AppMatch, AppPolicyMode, AppRule, AutoShieldConfig, CurtainHook, DenyMatch, DesktopRect,
     EncodedMask, ExclusionRect, FrameMask, GUARD_LINGER, Hotkey, InputGate, InputGateConfig, LensAppField,

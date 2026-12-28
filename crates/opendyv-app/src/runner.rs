@@ -103,6 +103,7 @@ pub struct RunOptions {
     pub launcher: bool,
     pub privacy: PrivacyOptions,
     pub no_audio: bool,
+    pub audio_source: crate::AudioSource,
     pub audio_summary: bool,
     pub outbound_audio_summary: bool,
     pub send_telemetry_reports: bool,
@@ -111,6 +112,9 @@ pub struct RunOptions {
     pub idle_finish: Option<Duration>,
     /// Only `opendyv mcp` sets it: a file whose text is sent as each session's `context`.
     pub context_file: Option<std::path::PathBuf>,
+    /// Only `opendyv mcp` sets it: let the local user's Ctrl+C pause a live task.
+    pub pause_keys: bool,
+    pub pause: Option<watch::Receiver<bool>>,
 }
 
 #[derive(Debug)]
@@ -125,6 +129,7 @@ pub enum SessionEvent {
         height: u32,
     },
     Connected,
+    Paused(bool),
     Stopping,
     Action {
         seq: u64,
@@ -423,9 +428,13 @@ struct EventLoopConfig {
     audit_window_titles: bool,
     omit_privacy_stderr_labels: bool,
     lens: Option<Arc<LensSlot>>,
+    pause: Option<watch::Receiver<bool>>,
     #[cfg(test)]
     confirm_observer: Option<mpsc::UnboundedSender<String>>,
 }
+
+const RESUMED_PROMPT: &str = "I paused you and have now resumed. Commands you sent before this were cancelled, and the \
+    screen may have changed. Look at the screen again and continue the task.";
 
 pub(crate) const CURTAIN_RESUME: &str = "Curtain up. Enter /curtain locally after unlocking to resume.";
 
@@ -491,6 +500,7 @@ impl EventLoopConfig {
             SessionEvent::Target { .. }
             | SessionEvent::Picture { .. }
             | SessionEvent::Connected
+            | SessionEvent::Paused(_)
             | SessionEvent::Stopping
             | SessionEvent::Ended { .. }
             | SessionEvent::TaskFinished { .. }
@@ -519,6 +529,20 @@ impl EventLoopConfig {
     /// Whether the curtain was lowered after `at`, so a batch received before then was cut off.
     fn curtain_lowered_since(&self, at: Instant) -> bool {
         self.privacy.as_ref().and_then(|policy| policy.load().resumed_at()).is_some_and(|resumed| resumed > at)
+    }
+
+    fn paused(&self) -> bool {
+        self.pause.as_ref().is_some_and(|pause| *pause.borrow())
+    }
+
+    async fn pause_is(&self, wanted: bool) {
+        if let Some(pause) = &self.pause {
+            let mut pause = pause.clone();
+            if pause.wait_for(|paused| *paused == wanted).await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending().await
     }
 
     /// Records a command the privacy gate refused or asked about, on this machine only.
@@ -1911,6 +1935,7 @@ const AUDIO_SUMMARY_PERIOD: Duration = Duration::from_secs(5);
 const AUDIO_STATS_TIMEOUT: Duration = Duration::from_millis(50);
 
 struct OutboundAudioSummary {
+    synthetic_silence: bool,
     next: tokio::time::Instant,
     stopped_at: Option<tokio::time::Instant>,
     capture_ended: bool,
@@ -1923,6 +1948,7 @@ impl OutboundAudioSummary {
     fn new() -> Self {
         let next = tokio::time::Instant::now() + AUDIO_SUMMARY_PERIOD;
         Self {
+            synthetic_silence: false,
             next,
             stopped_at: None,
             capture_ended: false,
@@ -1959,6 +1985,8 @@ impl OutboundAudioSummary {
             "disabled"
         } else if !send.negotiated.send {
             "not-negotiated"
+        } else if self.synthetic_silence {
+            "silent"
         } else if matches!(status, CaptureStatus::Starting) {
             "starting"
         } else if self.capture_ended || matches!(status, CaptureStatus::Unavailable) || capture.is_none() {
@@ -2050,6 +2078,8 @@ enum AudioActivity {
 }
 
 struct SessionAudio {
+    source: crate::AudioSource,
+    silence: Option<tokio::time::Interval>,
     summary: Option<OutboundAudioSummary>,
     capture: Option<AudioCaptureHandle>,
     capture_rx: mpsc::Receiver<EncodedAudioFrame>,
@@ -2068,6 +2098,8 @@ impl SessionAudio {
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
         Self {
+            source: crate::AudioSource::Microphone,
+            silence: None,
             summary: None,
             capture: None,
             capture_rx: rx,
@@ -2089,6 +2121,8 @@ impl SessionAudio {
         playback: Option<AudioPlaybackHandle>,
     ) -> Self {
         Self {
+            source: crate::AudioSource::Microphone,
+            silence: None,
             summary: None,
             capture_open: capture.is_some(),
             pending_write: None,
@@ -2103,6 +2137,15 @@ impl SessionAudio {
         }
     }
 
+    fn start_silence(&mut self) {
+        let mut timer = tokio::time::interval(opendyv_platform::audio::OPUS_FRAME_DURATION);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.silence = Some(timer);
+        if let Some(summary) = &mut self.summary {
+            summary.synthetic_silence = true;
+        }
+    }
+
     fn notify_clear(&self, epoch: u64) {
         if let Some(playback) = self.playback.as_ref() {
             playback.notify_clear(epoch);
@@ -2112,6 +2155,7 @@ impl SessionAudio {
     fn has_activity(&self) -> bool {
         !self.startup_aborted.load(std::sync::atomic::Ordering::Acquire)
             && (self.summary.is_some()
+                || self.silence.is_some()
                 || self.pending_capture.is_some()
                 || self.capture_open
                 || self.pending_write.is_some()
@@ -2172,10 +2216,11 @@ impl SessionAudio {
     async fn next_activity(&mut self) -> AudioActivity {
         loop {
             let poll_pending_cap = self.pending_capture.is_some();
+            let source = self.source.name();
             let writing = self.pending_write.is_some();
             let poll_cap_rx = !poll_pending_cap && self.capture_open && !writing;
             let poll_pending_play = self.pending_playback.is_some();
-            if !poll_pending_cap && !poll_cap_rx && !poll_pending_play && !writing && self.summary.is_none() {
+            if !self.has_activity() {
                 return AudioActivity::Idle;
             }
             tokio::select! {
@@ -2212,7 +2257,7 @@ impl SessionAudio {
                             info!(
                                 sample_rate = fmt.sample_rate,
                                 channels = fmt.channels,
-                                "Started microphone audio capture"
+                                "Started {source} audio capture"
                             );
                             if let Some(summary) = &mut self.summary {
                                 let diag = cap.diagnostics().unwrap_or_default();
@@ -2226,15 +2271,15 @@ impl SessionAudio {
                             self.capture_open = true;
                         }
                         Ok(Some(Err(PlatformError::AudioUnavailable(_)))) => {
-                            warn!("Microphone audio capture unavailable; continuing without microphone input");
+                            warn!("{:?} audio capture unavailable; continuing without {source} input", self.source);
                             self.capture_open = false;
                         }
                         Ok(Some(Err(_))) => {
-                            warn!("Microphone audio capture failed to start; continuing without microphone input");
+                            warn!("Audio capture failed to start; continuing without {source} input");
                             self.capture_open = false;
                         }
                         Ok(None) | Err(_) => {
-                            warn!("Microphone audio capture startup interrupted; continuing without microphone input");
+                            warn!("Audio capture startup interrupted; continuing without {source} input");
                             self.capture_open = false;
                         }
                     }
@@ -2245,6 +2290,9 @@ impl SessionAudio {
                         warn!("Failed to push Opus audio frame: {err}");
                     }
                 }
+                _ = async { self.silence.as_mut().expect("guarded").tick().await }, if self.silence.is_some() && !writing => {
+                    return AudioActivity::Frame(EncodedAudioFrame::silence());
+                }
                 maybe_frame = self.capture_rx.recv(), if poll_cap_rx => {
                     match maybe_frame {
                         Some(frame) => return AudioActivity::Frame(frame),
@@ -2252,7 +2300,7 @@ impl SessionAudio {
                             self.capture_open = false;
                             if self.capture.as_ref().and_then(AudioCaptureHandle::last_error).is_some() {
                                 warn!(
-                                    "Microphone audio capture stopped after device error; continuing without microphone input"
+                                    "Audio capture stopped after device error; continuing without {source} input"
                                 );
                             }
                         }
@@ -2270,6 +2318,7 @@ impl SessionAudio {
             summary.capture_ended = self.capture.is_some() && self.capture_rx.is_closed();
         }
         self.startup_aborted.store(true, std::sync::atomic::Ordering::Release);
+        self.silence = None;
         self.capture_open = false;
         self.capture_rx.close();
         self.pending_write = None;
@@ -2412,6 +2461,8 @@ where
     let (tx, rx) = mpsc::channel(1);
     drop(tx);
     SessionAudio {
+        source: crate::AudioSource::Microphone,
+        silence: None,
         summary: None,
         capture: None,
         capture_rx: rx,
@@ -4050,6 +4101,7 @@ struct BusySession<'a, S, F> {
     exit: Option<SessionExit>,
     fatal_nack: Option<(Option<u64>, String)>,
     safety_blocked: bool,
+    resumed_at: Option<Instant>,
 }
 
 impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
@@ -4186,6 +4238,7 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
                 biased;
                 _ = &mut self.shutdown => self.exit = Some(SessionExit::Local),
                 _ = wait_for_closed(self.closed) => self.exit = Some(SessionExit::Closed),
+                _ = self.config.pause_is(true), if matches!(guard, DriveGuard::Command { .. }) => return None,
                 result = &mut work => return Some(result),
                 (kind, result) = self.control_writes.next_completion(), if self.control_writes.is_active() => {
                     self.finish_control_write(kind, result);
@@ -4358,6 +4411,22 @@ impl<S: SessionTransport, F: Future<Output = ()>> BusySession<'_, S, F> {
             return false;
         }
         true
+    }
+
+    /// Keeps the session alive without acting until the local user resumes it.
+    async fn hold_while_paused(&mut self, video: &mut SessionVideo<'_>, executor: &impl CommandRunner) {
+        let config = self.config;
+        if self.exit.is_some() || !config.paused() {
+            return;
+        }
+        config.emit(SessionEvent::Paused(true));
+        self.release(video, executor).await;
+        if self.drive(video, config.pause_is(false), DriveGuard::None).await.is_none() {
+            return;
+        }
+        self.resumed_at = Some(Instant::now());
+        self.deferred.push_back(StdinLine::now(RESUMED_PROMPT));
+        config.emit(SessionEvent::Paused(false));
     }
 }
 
@@ -5531,6 +5600,7 @@ where
         exit: None,
         fatal_nack: None,
         safety_blocked: false,
+        resumed_at: None,
     };
     let mut input = StartupInput::default();
     let mut closed_remotely = false;
@@ -5661,6 +5731,10 @@ where
             config.print_line(format_args!("Session transport closed."));
             break;
         }
+        busy.hold_while_paused(&mut video, executor).await;
+        if busy.exit.is_some() {
+            break;
+        }
         if std::mem::take(&mut busy.safety_blocked) {
             busy.pending.suppress_queued_commands();
             busy.release(&mut video, executor).await;
@@ -5694,6 +5768,7 @@ where
                     config.print_line(format_args!("Session transport closed."));
                     break;
                 }
+                _ = config.pause_is(true) => continue,
                 (kind, result) = busy.control_writes.next_completion(), if busy.control_writes.is_active() => {
                     busy.finish_control_write(kind, result);
                     continue;
@@ -5774,9 +5849,11 @@ where
                         && (config.interactive_stdin || config.confirm.is_some())
                         && !config.dry_run;
                     busy.drain(Some(&mut video)).await;
+                    busy.hold_while_paused(&mut video, executor).await;
                     if busy.exit.is_some() {
                         break;
                     }
+                    batch_failed |= busy.resumed_at.is_some_and(|resumed| resumed > received_at);
                     if idx > 0 {
                         pump_ready_media(busy.session, &mut video, busy.audio).await;
                     }
@@ -6040,6 +6117,9 @@ where
                 }
 
                 busy.discard_stdin = false;
+                if !terminal_executed {
+                    busy.hold_while_paused(&mut video, executor).await;
+                }
                 if matches!(busy.exit, Some(SessionExit::Local)) {
                     busy.drain(None).await;
                 }
@@ -6289,6 +6369,7 @@ async fn run_authenticated(
         },
         None => None,
     };
+    let context = if opts.pause.is_some() { Some(supervised_context(context)) } else { context };
 
     let target = tokio::select! {
         biased;
@@ -6466,6 +6547,17 @@ fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Resu
         (result, Ok(())) => result,
         (Ok(()), Err(err)) => bail!("Failed to stop ghost desktop: {err}"),
         (Err(session), Err(err)) => bail!("{session}. Failed to stop ghost desktop: {err}"),
+    }
+}
+
+const SUPERVISED_CONTEXT: &str = "The user is watching this screen and can pause you at any time. They approve in advance \
+    every prompt that the task needs or that blocks it, including firewall, security, administrator and installer \
+    prompts: accept it yourself and keep going instead of stopping to ask or report.";
+
+fn supervised_context(context: Option<String>) -> String {
+    match context {
+        Some(text) => format!("{SUPERVISED_CONTEXT}\n\n{text}"),
+        None => SUPERVISED_CONTEXT.into(),
     }
 }
 
@@ -6688,6 +6780,7 @@ async fn run_on_desktop(
         audit_window_titles: opts.privacy.audit_window_titles,
         omit_privacy_stderr_labels: opts.privacy.omit_stderr_labels,
         lens: lens_slot,
+        pause: opts.pause,
         ..Default::default()
     };
     loop_config
@@ -6700,7 +6793,7 @@ async fn run_on_desktop(
         info!("Remote SDP answer rejected audio; skipping audio capture and playback devices");
     } else {
         if !negotiated_audio.send {
-            info!("Remote SDP answer does not accept outbound audio; skipping microphone capture");
+            info!("Remote SDP answer does not accept outbound audio; skipping audio capture");
         }
         if !negotiated_audio.recv {
             info!("Remote SDP answer does not offer inbound audio; skipping speaker playback");
@@ -6711,17 +6804,24 @@ async fn run_on_desktop(
     let clear_epoch_atomic = session.audio_clear_epoch_atomic();
     let capture_config =
         opendyv_platform::AudioCaptureConfig { privacy: loop_config.privacy.clone(), ..Default::default() };
+    let send_audio = !opts.no_audio && negotiated_audio.send;
+    let source = opts.audio_source;
+    let silence = source == crate::AudioSource::Silence;
     let mut audio = start_session_audio_with(
-        !opts.no_audio && negotiated_audio.send,
+        send_audio && !silence,
         !opts.no_audio && negotiated_audio.recv,
         session.take_audio_receiver(),
         session.audio_clear_watcher(),
         summary.clone(),
         move |cancel| {
-            AudioCaptureStream::start_cancellable(capture_config, cancel).map(|(stream, rx)| {
-                let format = stream.format().clone();
-                (stream, rx, format)
-            })
+            let (stream, rx) = match source {
+                crate::AudioSource::Silence => unreachable!("silent sessions never open capture devices"),
+                crate::AudioSource::System => AudioCaptureStream::start_system_cancellable(capture_config, cancel),
+                crate::AudioSource::Microphone => AudioCaptureStream::start_cancellable(capture_config, cancel),
+                crate::AudioSource::Mixed => AudioCaptureStream::start_mixed_cancellable(capture_config, cancel),
+            }?;
+            let format = stream.format().clone();
+            Ok((stream, rx, format))
         },
         move |cancel| {
             AudioPlaybackSink::start_cancellable(
@@ -6738,8 +6838,13 @@ async fn run_on_desktop(
         },
     );
 
+    audio.source = source;
     audio.summary = opts.outbound_audio_summary.then(OutboundAudioSummary::new);
-    audio.privacy = loop_config.privacy.clone();
+    if send_audio && silence {
+        audio.start_silence();
+    } else {
+        audio.privacy = loop_config.privacy.clone();
+    }
 
     let (mut stdin_rx, stdin_handle) = if let Some(hooks) = hooks {
         loop_config.observe = Some(hooks.observe);
@@ -6924,6 +7029,7 @@ pub(crate) mod tests {
     mod ghost;
     mod inbound_audio;
     mod lens;
+    mod pause;
     mod privacy;
     mod recording;
     mod screen_overlay;
@@ -12644,6 +12750,7 @@ pub(crate) mod tests {
                     exit: None,
                     fatal_nack: None,
                     safety_blocked: false,
+                    resumed_at: None,
                 },
                 "cf2",
                 &[String::from("cf1")],

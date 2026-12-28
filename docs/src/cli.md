@@ -335,7 +335,17 @@ session ends the run.
   them; see
   [Annotations on the desktop](platforms.md#annotations-on-the-desktop). The
   video and the launcher preview show them either way.
-- `--no-audio`: disable microphone capture, remote audio playback, and WebRTC
+- `--audio-source <SOURCE>`: select what to send when the peer accepts audio.
+  `microphone` (the `run` default) uses the default microphone. `silence`
+  (the `mcp` default) sends a silent Opus packet every 20 ms without opening
+  an input device. `system` captures the default output. `mixed` combines
+  that output and the microphone at equal gain. System capture uses Windows
+  WASAPI loopback, a PulseAudio monitor (including PipeWire's PulseAudio
+  server) on Linux, or CoreAudio loopback on an output-only device on macOS.
+  If capture cannot start, the session continues without outgoing audio;
+  `system` never falls back to a microphone. Playback remains enabled for
+  all four sources, so system audio can include the assistant's own replies.
+- `--no-audio`: disable capture, remote audio playback, and WebRTC
   audio track negotiation without opening any audio device. For a text-only
   session without a display, use `--dry-run --no-video --no-audio` with
   the mock peer. The default endpoint has
@@ -1050,8 +1060,11 @@ claude mcp add opendyv-live -- opendyv mcp
 The server takes the [session flags for run](#opendyv-run-prompt) except
 for procedure recording and `--audit-window-titles`, and the
 [privacy options](#privacy-options). The tool call supplies the prompt, so there's
-no positional argument. Audio defaults to off. Pass `--audio` to enable the microphone and
-playback, or `--no-audio` to keep them off. The flags conflict.
+no positional argument. The default `--audio-source silence` keeps the WebRTC
+audio section without accessing the microphone. `--audio` is shorthand for
+`--audio-source microphone`. `--no-audio` disables audio negotiation and
+playback entirely. These three flags are mutually exclusive. The caller
+cannot change the source in a tool request.
 `--dry-run` alone still shares your screen.
 
 Pass `--idle-finish <SECS>` (a positive integer, off by default, `mcp`
@@ -1119,10 +1132,28 @@ For example, call `skydive_task` with these arguments.
 
 Supply `params._meta.progressToken` on `tools/call` to receive
 `notifications/progress` as the session connects, updates the status label,
-runs commands, reports safety decisions and stops. During a live session,
-opendyv uses `elicitation/create` to ask you to approve a Skydive `confirm` or
-a local `--confirm-on-*` privacy gate (without naming the target app or window
-title). If the client doesn't support elicitation, opendyv denies the request.
+runs commands, reports safety decisions, pauses and stops.
+
+A live task on your own Windows desktop runs under your supervision. opendyv
+approves each Skydive `confirm` automatically and lists it in `auto_approved`.
+It also tells Skydive, ahead of any `--context-file` text, to accept prompts
+that the task needs or that block it, such as firewall, administrator and
+installer prompts. That text counts toward the 32 KiB context limit.
+Press Ctrl+C in any window to pause. opendyv interrupts the current command,
+releases held keys and buttons, and cancels the commands Skydive already sent.
+The Ctrl+C that pauses doesn't reach the focused app, so it copies nothing.
+While paused, Ctrl+C copies as usual, video keeps flowing, and `timeout_secs`
+and the idle clock stop. Press Ctrl+Alt+C to resume. opendyv then tells
+Skydive to look at the screen again and continue. opendyv ignores the Ctrl+C
+that Skydive presses. Windows doesn't deliver these keys to opendyv on the UAC
+secure desktop, or while an elevated window has the focus unless opendyv is
+elevated too.
+
+A local `--confirm-on-*` privacy gate still uses `elicitation/create` to ask
+you, without naming the target app or window title. On Linux, on macOS, in a
+ghost desktop, or if opendyv can't watch the keyboard, there is no pause key and
+a Skydive `confirm` is asked the same way. If the client doesn't support
+elicitation, opendyv denies the request.
 
 The session ends after opendyv sends the result for `task.finish`, on
 `stop`, `hangup`, session close or error, or when you cancel or reach the
@@ -1151,6 +1182,12 @@ confirmation denied the task. Check `last_label`, `safety_outcomes`,
 `close_reason` and any `error` for details. `executed_commands` counts
 commands that started. `failed_commands` counts unsuccessful results,
 including commands the runner skipped or interrupted.
+`steps` lists each status label in order with the number of `commands` of each
+kind that started under it and up to eight distinct `failures`. It keeps the
+last 64 steps and counts the rest in `omitted_steps`. `auto_approved` holds the
+first 32 confirmations approved for you, and `pauses` counts your pauses. Empty
+fields are left out. Skydive forgets everything between tasks, so the calling
+agent should keep what it needs from these fields.
 `ink_text` lists what Skydive wrote with `ink` commands, in order, and is absent
 when it wrote nothing.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you

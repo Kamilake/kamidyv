@@ -115,9 +115,11 @@ struct SessionArgs {
     save_as_procedure: Option<std::path::PathBuf>,
     /// Optional prompt sent after session creation and the first video write (unless video is off)
     prompt: Option<String>,
-    /// Disable microphone capture, remote audio playback, and WebRTC audio track negotiation (use --dry-run --no-video without a display)
+    /// Disable capture, remote audio playback, and WebRTC audio track negotiation
     #[arg(long)]
     no_audio: bool,
+    #[arg(long, value_enum, conflicts_with = "no_audio", default_value_t = AudioSource::Microphone)]
+    audio_source: AudioSource,
     #[arg(
         long,
         help_heading = "Privacy",
@@ -215,11 +217,36 @@ impl ForkArgs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AudioSource {
+    /// Send silent Opus packets without opening an input device
+    Silence,
+    /// Capture audio playing on the default output device
+    System,
+    /// Capture the default microphone
+    Microphone,
+    /// Mix system playback and the default microphone at equal gain
+    Mixed,
+}
+
+impl AudioSource {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Silence => "silence",
+            Self::System => "system",
+            Self::Microphone => "microphone",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct McpArgs {
-    #[arg(long, conflicts_with = "no_audio", help = "Enable microphone capture and audio playback")]
+    #[arg(long, conflicts_with = "no_audio", help = "Alias for --audio-source microphone")]
     audio: bool,
-    #[arg(long, help = "Disable audio (the default)")]
+    #[arg(long, value_enum, conflicts_with_all = ["audio", "no_audio"], default_value_t = AudioSource::Silence)]
+    audio_source: AudioSource,
+    #[arg(long, help = "Omit WebRTC audio negotiation and disable playback and capture")]
     no_audio: bool,
     #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..),
           help = "End a task as idle after this many quiet seconds; check the result (off by default)")]
@@ -317,6 +344,7 @@ fn parse_launch(raw: &str) -> Result<Box<[String]>, &'static str> {
 impl From<SessionArgs> for RunOptions {
     fn from(args: SessionArgs) -> Self {
         let mut options = args.session.options(args.prompt, args.no_audio);
+        options.audio_source = args.audio_source;
         if let Some(ghost) = &mut options.ghost {
             ghost.cow_home = args.ghost_cow_home;
         }
@@ -337,7 +365,8 @@ impl From<GuiArgs> for RunOptions {
 
 impl From<McpArgs> for RunOptions {
     fn from(args: McpArgs) -> Self {
-        let mut options = args.session.options(None, !args.audio);
+        let mut options = args.session.options(None, args.no_audio);
+        options.audio_source = if args.audio { AudioSource::Microphone } else { args.audio_source };
         options.idle_finish = args.idle_finish.map(|secs| std::time::Duration::from_secs(secs.into()));
         options.context_file = args.context_file;
         options.privacy.cli = args.privacy.cli_privacy();
@@ -373,12 +402,15 @@ impl SessionFlags {
             launcher: false,
             privacy: Default::default(),
             no_audio,
+            audio_source: AudioSource::Microphone,
             audio_summary: self.audio_summary,
             outbound_audio_summary: self.outbound_audio_summary,
             send_telemetry_reports: self.telemetry_report,
             ice_servers: ice_server_override(self.ice_servers, self.no_ice_servers),
             idle_finish: None,
             context_file: None,
+            pause_keys: false,
+            pause: None,
         }
     }
 }

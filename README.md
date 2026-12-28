@@ -74,8 +74,11 @@ display server, input backend, monitors, audio and sign-in.
   socket. The `ydotool` fallback needs a compatible 1.x CLI and a reachable
   `ydotoold` with access to `/dev/uinput`. Denying consent blocks input.
 
-`--dry-run` prevents pointer and keyboard input. It still shares your screen
-and can use your microphone. `--no-audio` omits audio negotiation, which
+`--dry-run` prevents pointer and keyboard input. It still shares your screen.
+`opendyv mcp` defaults to `--audio-source silence`: it sends silent Opus
+packets without opening the microphone. `opendyv run` defaults to
+`microphone`. Both accept `--audio-source system` for desktop playback or
+`--audio-source mixed` for playback plus microphone. `--no-audio` omits audio negotiation, which
 [can prevent a live connection](https://ottoops.com/opendyv/troubleshooting.html#live-session-rejected-before-sessioncreated).
 [Getting started](https://ottoops.com/opendyv/getting-started.html#first-session)
 walks you through your first session.

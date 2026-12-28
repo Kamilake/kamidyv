@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -5,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use opendyv_auth::{AuthSource, Credentials, resolve_credentials, sanitize_diagnostic_text};
 use opendyv_platform::{
-    AppMatch, AppPolicyMode, AppRule, InputGate, Lens, LensSource, PolicyEdit, PrivacyPolicyState, RegionKind,
-    RegionMask, RuleMode, RuleScope, Shield,
+    AppMatch, AppPolicyMode, AppRule, InputGate, Lens, LensSource, OverlayNotice, OverlayState, PauseKeys, PolicyEdit,
+    PrivacyPolicyState, RegionKind, RegionMask, RuleMode, RuleScope, Shield,
 };
 use opendyv_protocol::{ClientEvent, CloseReason, CommandKind, MAX_EVENT_BYTES, SafetyOutcome};
 use semver::Version;
@@ -15,12 +16,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
+use tracing::warn;
 
 use crate::preferences::{LauncherSlot, PrivacyDiagnostics, PrivacyOptions, resolve_lens_choice};
 use crate::privacy_args::{AppField, LensChoice, parse_app, parse_hotkey, parse_rect, parse_region, parse_title};
 use crate::runner::{
-    ConfirmHandler, ConfirmResponse, RunOptions, SessionEvent, SessionHooks, SessionPrivacy, ShutdownReason,
-    command_kind_label, run_with_hooks,
+    ConfirmHandler, ConfirmResponse, ConfirmSource, RunOptions, SessionEvent, SessionHooks, SessionPrivacy,
+    ShutdownReason, command_kind_label, run_with_hooks,
 };
 use crate::update::{self, Installed, check};
 use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
@@ -28,6 +30,10 @@ use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: usize = 8 * MAX_EVENT_BYTES;
 const MAX_MCP_PRIVACY_ITEMS: usize = 64;
+const MAX_STEPS: usize = 64;
+const MAX_STEP_FAILURES: usize = 8;
+const MAX_APPROVALS: usize = 32;
+const MAX_REPORT_CHARS: usize = 500;
 
 fn tools() -> Value {
     let none = json!({"type":"object","properties":{},"additionalProperties":false});
@@ -53,7 +59,9 @@ fn tools() -> Value {
          "inputSchema":none,
          "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}},
         {"name":"skydive_task",
-         "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Optional \
+         "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
+             new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
+             approvals and failures yourself. The local user can pause a task, which delays the result. Optional \
              privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
@@ -332,11 +340,65 @@ impl Elicitation {
     }
 }
 
+type Notify = Arc<dyn Fn(&mut Summary, String) + Send + Sync>;
+
+/// Approves what Skydive asks, since the local user watches and can pause. The gates the user
+/// turned on with `--confirm-on-*` still go to `ask`.
+fn supervised(summary: Arc<Mutex<Summary>>, notify: Notify, ask: Option<ConfirmHandler>) -> ConfirmHandler {
+    Arc::new(move |request| match (request.source, &ask) {
+        (ConfirmSource::Skydive, _) => {
+            let mut summary = summary.lock().unwrap();
+            let message = summary.approve(&request.prompt);
+            notify(&mut summary, message);
+            Box::pin(std::future::ready(ConfirmResponse::Approved))
+        }
+        (ConfirmSource::Privacy, Some(ask)) => ask(request),
+        (ConfirmSource::Privacy, None) => Box::pin(std::future::ready(ConfirmResponse::Denied {
+            reason: "the MCP client cannot ask for confirmation".into(),
+        })),
+    })
+}
+
+/// Shows the pause on screen and puts back the notice it covered.
+fn show_pause(overlay: &OverlayState, covered: &Mutex<Option<OverlayNotice>>, paused: bool) {
+    let mut covered = covered.lock().unwrap();
+    if paused {
+        *covered = overlay.notice();
+        overlay.set_notice(Some(OverlayNotice {
+            title: "Skydive is paused".into(),
+            detail: "Press Ctrl+Alt+C to resume".into(),
+        }));
+    } else {
+        overlay.set_notice(covered.take());
+    }
+}
+
+fn report_line(text: &str) -> String {
+    sanitize_diagnostic_text(text).chars().take(MAX_REPORT_CHARS).collect()
+}
+
+/// What Skydive did under one status label.
+#[derive(Default, Serialize)]
+struct Step {
+    label: Option<String>,
+    commands: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failures: Vec<String>,
+}
+
 #[derive(Default, Serialize)]
 struct Summary {
     #[serde(skip)]
     progress: u64,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "VecDeque::is_empty")]
+    steps: VecDeque<Step>,
+    #[serde(skip_serializing_if = "is_zero")]
+    omitted_steps: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    auto_approved: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pauses: usize,
     last_label: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ink_text: Vec<String>,
@@ -346,6 +408,10 @@ struct Summary {
     close_reason: Option<CloseReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 type Stop = watch::Sender<Option<&'static str>>;
@@ -376,7 +442,7 @@ impl IdleClock {
             (Self::Running(active), SessionEvent::CommandResult { seq, .. }) if active == *seq => {
                 Self::QuietSince(Instant::now())
             }
-            (Self::QuietSince(_), SessionEvent::Status(_) | SessionEvent::Safety { .. }) => {
+            (Self::QuietSince(_), SessionEvent::Status(_) | SessionEvent::Safety { .. } | SessionEvent::Paused(_)) => {
                 Self::QuietSince(Instant::now())
             }
             _ => return false,
@@ -385,14 +451,37 @@ impl IdleClock {
     }
 }
 
-async fn idle_expired(clock: &mut watch::Receiver<IdleClock>, limit: Duration) {
+/// Sleeps until `deadline`, pushed back by however long the session is paused.
+async fn sleep_unpaused(mut deadline: Instant, paused: &mut watch::Receiver<bool>) {
+    loop {
+        if *paused.borrow_and_update() {
+            let since = Instant::now();
+            if paused.wait_for(|paused| !paused).await.is_err() {
+                return std::future::pending().await;
+            }
+            deadline += since.elapsed();
+            continue;
+        }
+        tokio::select! {
+            biased;
+            changed = paused.changed() => {
+                if changed.is_err() {
+                    return tokio::time::sleep_until(deadline).await;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => return,
+        }
+    }
+}
+
+async fn idle_expired(clock: &mut watch::Receiver<IdleClock>, limit: Duration, paused: &mut watch::Receiver<bool>) {
     loop {
         let state = *clock.borrow_and_update();
         let changed = match state {
             IdleClock::QuietSince(last) => tokio::select! {
                 biased;
                 changed = clock.changed() => changed,
-                _ = tokio::time::sleep_until(last + limit) => return,
+                _ = sleep_unpaused(last + limit, paused) => return,
             },
             IdleClock::Unarmed | IdleClock::Running(_) => clock.changed().await,
         };
@@ -403,15 +492,49 @@ async fn idle_expired(clock: &mut watch::Receiver<IdleClock>, limit: Duration) {
 }
 
 impl Summary {
+    fn approve(&mut self, prompt: &str) -> String {
+        let prompt = report_line(prompt);
+        let message = format!("approved automatically: {prompt}");
+        if self.auto_approved.len() < MAX_APPROVALS {
+            self.auto_approved.push(prompt);
+        }
+        message
+    }
+
+    fn begin_step(&mut self, label: Option<String>) {
+        if self.steps.len() == MAX_STEPS {
+            self.steps.pop_front();
+            self.omitted_steps += 1;
+        }
+        self.steps.push_back(Step { label, ..Step::default() });
+    }
+
+    fn step(&mut self) -> &mut Step {
+        if self.steps.is_empty() {
+            self.begin_step(None);
+        }
+        self.steps.back_mut().unwrap()
+    }
+
     fn event(&mut self, event: SessionEvent, tx: &Stop) -> Option<String> {
         Some(match event {
             SessionEvent::Connected => "connected".into(),
+            SessionEvent::Paused(true) => {
+                self.pauses += 1;
+                "paused by the local user".into()
+            }
+            SessionEvent::Paused(false) => "resumed by the local user".into(),
             SessionEvent::Status(label) => {
+                let step = report_line(&label);
+                if !step.is_empty() && self.steps.back().and_then(|last| last.label.as_ref()) != Some(&step) {
+                    self.begin_step(Some(step));
+                }
                 self.last_label = Some(label.clone());
                 label
             }
             SessionEvent::Action { kind, text, .. } => {
                 self.executed_commands += 1;
+                *self.step().commands.entry(command_kind_label(&kind).to_string()).or_default() += 1;
                 let mut message = format!("starting {}", command_kind_label(&kind));
                 if let Some(text) = text {
                     message = format!("{message}: {}", sanitize_diagnostic_text(&text));
@@ -422,7 +545,16 @@ impl Summary {
             SessionEvent::CommandResult { kind, ok, error, .. } => {
                 if !ok {
                     self.failed_commands += 1;
-                    if kind == CommandKind::Confirm
+                    let reason = error.as_deref().unwrap_or("failed");
+                    let skipped = reason.starts_with("skipped ");
+                    if !skipped {
+                        let failure = report_line(&format!("{}: {reason}", command_kind_label(&kind)));
+                        let failures = &mut self.step().failures;
+                        if failures.len() < MAX_STEP_FAILURES && !failures.contains(&failure) {
+                            failures.push(failure);
+                        }
+                    }
+                    if (kind == CommandKind::Confirm && !skipped)
                         || matches!(
                             error.as_deref(),
                             Some(
@@ -493,28 +625,52 @@ impl Active {
         let prompts = Arc::new(Elicitation::default());
         let summary = Arc::new(Mutex::new(Summary::default()));
         let policy_slot = LauncherSlot::default();
-        let observe = {
+        let (pause, paused) = watch::channel(false);
+        // A ghost desktop leaves the keyboard to the user, whose Ctrl+C there is only a copy.
+        let keys = if opts.pause_keys && !opts.dry_run && opts.ghost.is_none() {
+            PauseKeys::start(pause)
+                .inspect_err(|err| warn!("{err}. Skydive's confirmations go to the MCP client instead"))
+                .ok()
+        } else {
+            None
+        };
+        opts.pause = keys.is_some().then(|| paused.clone());
+        let overlay = Arc::<OverlayState>::default();
+        let notify: Notify = {
             let output = output.clone();
-            let summary = summary.clone();
-            let tx = tx.clone();
-            Arc::new(move |event| {
-                if idle_limit.is_some() {
-                    idle.send_if_modified(|clock| clock.observe(&event));
-                }
-                let mut summary = summary.lock().unwrap();
-                let message = summary.event(event, &tx);
-                if let (Some(token), Some(message)) = (&progress, message) {
+            Arc::new(move |summary, message| {
+                if let Some(token) = &progress {
                     summary.progress += 1;
                     output.send(json!({"jsonrpc":"2.0","method":"notifications/progress",
                         "params":{"progressToken":token,"progress":summary.progress,"message":message}}));
                 }
             })
         };
+        let observe = {
+            let summary = summary.clone();
+            let tx = tx.clone();
+            let notify = notify.clone();
+            let overlay = overlay.clone();
+            let covered = Mutex::default();
+            Arc::new(move |event| {
+                if idle_limit.is_some() {
+                    idle.send_if_modified(|clock| clock.observe(&event));
+                }
+                if let SessionEvent::Paused(paused) = event {
+                    show_pause(&overlay, &covered, paused);
+                }
+                let mut summary = summary.lock().unwrap();
+                if let Some(message) = summary.event(event, &tx) {
+                    notify(&mut summary, message);
+                }
+            })
+        };
+        let ask = (elicit && !opts.dry_run).then(|| prompts.clone().handler(output.clone()));
         let hooks = SessionHooks {
             quiet_stdout: true,
-            overlay: Arc::default(),
+            overlay,
             input: mpsc::channel(1).1,
-            confirm: (elicit && !opts.dry_run).then(|| prompts.clone().handler(output.clone())),
+            confirm: if keys.is_some() { Some(supervised(summary.clone(), notify, ask)) } else { ask },
             observe,
         };
         if let Some(ghost) = &mut opts.ghost {
@@ -526,16 +682,17 @@ impl Active {
         let privacy = opts.privacy.clone();
         opts.initial_prompt = Some(args.prompt);
         let timeout = tx.clone();
+        let (mut limit_paused, mut idle_paused) = (paused.clone(), paused);
         let shutdown = Box::pin(async move {
             let limit = async {
                 match args.deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    Some(deadline) => sleep_unpaused(deadline, &mut limit_paused).await,
                     None => std::future::pending().await,
                 }
             };
             let idle = async {
                 match idle_limit {
-                    Some(limit) => idle_expired(&mut idle_rx, limit).await,
+                    Some(limit) => idle_expired(&mut idle_rx, limit, &mut idle_paused).await,
                     None => std::future::pending().await,
                 }
             };
@@ -552,6 +709,7 @@ impl Active {
         let finished = tx.clone();
         let job = Box::pin(async move {
             let result = run.await;
+            drop(keys);
             let mut summary = summary.lock().unwrap();
             if let Err(err) = result {
                 summary.error = Some(err.to_string());
@@ -1078,7 +1236,8 @@ async fn wind_down(active: Option<Active>, doctor: Option<Job>, privacy_status: 
     }
 }
 
-pub async fn run(opts: RunOptions) -> Result<()> {
+pub async fn run(mut opts: RunOptions) -> Result<()> {
+    opts.pause_keys = true;
     check::refresh_in_background();
     serve(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), session).await
 }
@@ -1104,14 +1263,32 @@ mod tests {
     #[test]
     fn registration_controls_media_and_live_input() {
         let defaults = options(&[]);
-        assert!(defaults.no_audio && !defaults.dry_run && !defaults.no_video && defaults.ghost.is_none());
+        assert!(!defaults.no_audio && !defaults.dry_run && !defaults.no_video && defaults.ghost.is_none());
+        assert_eq!(defaults.audio_source, crate::AudioSource::Silence);
         let private = options(&["--ghost", "--ghost-size", "960x640", "--launch", "editor file"]);
-        assert!(private.no_audio && private.initial_prompt.is_none());
+        assert!(!private.no_audio && private.initial_prompt.is_none());
+        assert_eq!(private.audio_source, crate::AudioSource::Silence);
         let ghost = private.ghost.unwrap();
         assert_eq!(ghost.size, (960, 640));
         assert_eq!(&*ghost.launch[0], &["editor", "file"]);
         assert!(options(&["--no-audio"]).no_audio);
         assert!(!options(&["--audio"]).no_audio);
+        assert_eq!(options(&["--audio"]).audio_source, crate::AudioSource::Microphone);
+        for source in ["silence", "system", "microphone", "mixed"] {
+            let opts = options(&["--audio-source", source]);
+            assert!(!opts.no_audio);
+            assert_eq!(opts.audio_source.name(), source);
+            let Commands::Run(args) =
+                Cli::try_parse_from(["opendyv", "run", "--audio-source", source]).unwrap().command
+            else {
+                panic!()
+            };
+            assert_eq!(RunOptions::from(args).audio_source, opts.audio_source);
+        }
+        assert!(Cli::try_parse_from(["opendyv", "mcp", "--audio-source", "unknown"]).is_err());
+        for flag in ["--audio", "--no-audio"] {
+            assert!(Cli::try_parse_from(["opendyv", "mcp", flag, "--audio-source", "silence"]).is_err());
+        }
         for flags in [&["--audio", "--no-audio"][..], &["prompt"], &["--listen", "1234"], &["--port", "8080"]] {
             assert!(Cli::try_parse_from([&["opendyv", "mcp"], flags].concat()).is_err());
         }
@@ -1123,6 +1300,7 @@ mod tests {
             };
             let opts = RunOptions::from(args);
             assert!(!opts.no_audio);
+            assert_eq!(opts.audio_source, crate::AudioSource::Microphone);
             assert_eq!(opts.initial_prompt.as_deref(), Some("hello"));
         }
     }
@@ -1238,7 +1416,8 @@ mod tests {
         let run = serve(options(&[]), BufReader::new(input), output, move |opts, hooks, shutdown, output| {
             let wire_results_sink = Arc::clone(&wire_results_sink);
             async move {
-                assert!(!opts.dry_run && !opts.no_video && opts.no_audio);
+                assert!(!opts.dry_run && !opts.no_video && !opts.no_audio);
+                assert_eq!(opts.audio_source, crate::AudioSource::Silence);
                 assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
                 assert!(hooks.quiet_stdout);
                 assert_eq!(hooks.confirm.is_some(), elicit);
@@ -1535,6 +1714,76 @@ mod tests {
         })
         .await;
         assert_eq!(result["structuredContent"]["ink_text"], json!(["Informe Pampa 47", "second"]), "{result}");
+    }
+
+    #[tokio::test]
+    async fn supervision_approves_skydive_but_not_the_users_own_gates() {
+        use crate::runner::ConfirmRequest;
+
+        let summary = Arc::new(Mutex::new(Summary::default()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = sent.clone();
+        let notify: Notify = Arc::new(move |_, message| sink.lock().unwrap().push(message));
+        let confirm = supervised(summary.clone(), notify, None);
+        let request = |source| ConfirmRequest { source, command_id: "c".into(), prompt: "Install the runtime?".into() };
+        assert!(matches!(confirm(request(ConfirmSource::Skydive)).await, ConfirmResponse::Approved));
+        assert!(matches!(confirm(request(ConfirmSource::Privacy)).await, ConfirmResponse::Denied { .. }));
+        assert_eq!(summary.lock().unwrap().auto_approved, ["Install the runtime?"]);
+        assert_eq!(*sent.lock().unwrap(), ["approved automatically: Install the runtime?"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_spent_paused_does_not_count_toward_a_deadline() {
+        let (pause, mut paused) = watch::channel(false);
+        let start = Instant::now();
+        let user = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            pause.send_replace(true);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            pause.send_replace(false);
+        };
+        tokio::join!(sleep_unpaused(start + Duration::from_secs(5), &mut paused), user);
+        assert_eq!(start.elapsed().as_secs(), 65);
+    }
+
+    #[test]
+    fn steps_group_commands_and_failures_by_label() {
+        let mut summary = Summary::default();
+        let stop = watch::channel(None).0;
+        let action = |kind| SessionEvent::Action { seq: 1, kind, non_default_click: false, text: None };
+        let failed = |kind, error: &str| SessionEvent::CommandResult {
+            seq: 1,
+            command_id: "c".into(),
+            kind,
+            ok: false,
+            error: Some(error.into()),
+            output: None,
+        };
+        for event in [
+            action(CommandKind::Click),
+            SessionEvent::Status("Installing".into()),
+            action(CommandKind::Click),
+            action(CommandKind::Click),
+            failed(CommandKind::Click, "no window"),
+            failed(CommandKind::Confirm, "skipped after earlier command failure"),
+            SessionEvent::Status("Installing".into()),
+            SessionEvent::Paused(true),
+            SessionEvent::Paused(false),
+        ] {
+            summary.event(event, &stop);
+        }
+        assert_eq!(
+            json!(summary.steps),
+            json!([
+                {"label":null,"commands":{"click":1}},
+                {"label":"Installing","commands":{"click":2},"failures":["click: no window"]}
+            ])
+        );
+        assert_eq!((summary.pauses, summary.failed_commands, summary.outcome), (1, 2, ""));
+        for n in 0..MAX_STEPS {
+            summary.event(SessionEvent::Status(format!("step {n}")), &stop);
+        }
+        assert_eq!((summary.steps.len(), summary.omitted_steps), (MAX_STEPS, 2));
     }
 
     #[test]

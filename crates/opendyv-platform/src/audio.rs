@@ -89,6 +89,10 @@ impl EncodedAudioFrame {
     pub fn new(opus: Bytes) -> Self {
         Self { opus, captured_at: Instant::now(), duration: OPUS_FRAME_DURATION, prev_dropped_packets: 0 }
     }
+
+    pub fn silence() -> Self {
+        Self::new(Bytes::from_static(&[0xf8, 0xff, 0xfe]))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1387,7 +1391,7 @@ struct CaptureSignal {
     queue: Mutex<CaptureQueue>,
     condvar: Condvar,
     running: AtomicBool,
-    caller_cancelled: AtomicBool,
+    caller_cancelled: Arc<AtomicBool>,
     external_cancel: Option<Arc<AtomicBool>>,
     first_callback: AtomicBool,
     startup_phase: Mutex<StartupPhase>,
@@ -1412,7 +1416,7 @@ impl CaptureSignal {
             queue: Mutex::new(CaptureQueue { stopped: false, chunks: VecDeque::new(), last_error: None }),
             condvar: Condvar::new(),
             running: AtomicBool::new(true),
-            caller_cancelled: AtomicBool::new(false),
+            caller_cancelled: Arc::default(),
             external_cancel,
             first_callback: AtomicBool::new(false),
             startup_phase: Mutex::new(StartupPhase::Preparing),
@@ -1605,6 +1609,66 @@ impl CaptureSignal {
     }
 }
 
+struct SystemMixer {
+    signal: Arc<CaptureSignal>,
+    resampler: StereoResampler,
+    pending: VecDeque<f32>,
+    captured_at: Option<Instant>,
+}
+
+impl SystemMixer {
+    fn new(signal: Arc<CaptureSignal>, system_rate: u32, mic_rate: u32) -> Result<Self, PlatformError> {
+        Ok(Self {
+            signal,
+            resampler: StereoResampler::new(system_rate, mic_rate)?,
+            pending: VecDeque::new(),
+            captured_at: None,
+        })
+    }
+
+    fn mix(&mut self, mic: &mut [f32], captured_at: &mut Instant, privacy: Option<&PrivacyPolicyHandle>) {
+        let blocked = |time| privacy.is_some_and(|policy| !policy.admits_microphone(time));
+        if self.captured_at.is_some_and(blocked) {
+            self.resampler.reset();
+            self.pending.clear();
+            self.captured_at = None;
+        }
+        let chunks = {
+            let mut queue = self.signal.queue.lock().unwrap_or_else(|err| err.into_inner());
+            std::mem::take(&mut queue.chunks)
+        };
+        let mut converted = Vec::new();
+        let mut oldest = self.captured_at;
+        for chunk in chunks {
+            if blocked(chunk.captured_at) {
+                continue;
+            }
+            oldest.get_or_insert(chunk.captured_at);
+            self.captured_at = Some(chunk.captured_at);
+            self.resampler.process_interleaved(&chunk.stereo, &mut converted);
+        }
+        if oldest.is_some_and(blocked) {
+            self.resampler.reset();
+            self.pending.clear();
+            self.captured_at = None;
+            mic.fill(0.0);
+            return;
+        }
+        self.pending.extend(converted);
+        let frame_samples = self.resampler.output_rate() as usize * OPUS_FRAME_DURATION_MS as usize / 1000;
+        let limit = mic.len() + 2 * frame_samples * usize::from(OPUS_CHANNELS);
+        self.pending.drain(..self.pending.len().saturating_sub(limit));
+        if let Some(time) = oldest
+            && !self.pending.is_empty()
+        {
+            *captured_at = (*captured_at).min(time);
+        }
+        for sample in mic {
+            *sample = (*sample + self.pending.pop_front().unwrap_or_default()) * 0.5;
+        }
+    }
+}
+
 /// Computes an inner readiness deadline strictly shorter than `startup_timeout` so silent/unlinked
 /// streams emit `PlatformError::AudioUnavailable` before the outer `recv_timeout` expires.
 fn startup_readiness_deadline(startup_timeout: Duration) -> Instant {
@@ -1636,16 +1700,39 @@ impl AudioCaptureStream {
     }
 
     pub fn start(config: AudioCaptureConfig) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
+        Self::start_microphone(config, None, false)
+    }
+
+    pub fn start_cancellable(
+        config: AudioCaptureConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
+        Self::start_microphone(config, Some(cancel), false)
+    }
+
+    pub fn start_mixed_cancellable(
+        config: AudioCaptureConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
+        Self::start_microphone(config, Some(cancel), true)
+    }
+
+    fn start_microphone(
+        config: AudioCaptureConfig,
+        cancel: Option<Arc<AtomicBool>>,
+        mix_system: bool,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
         let startup_timeout = config.startup_timeout;
         Self::start_with_opener_and_pipeline_cancellable(
             config,
-            None,
+            cancel,
+            mix_system,
             move |signal| open_default_cpal_input(signal, startup_timeout),
             |format, _signal| AudioCapturePipeline::new(format.sample_rate, format.channels),
         )
     }
 
-    pub fn start_cancellable(
+    pub fn start_system_cancellable(
         config: AudioCaptureConfig,
         cancel: Arc<AtomicBool>,
     ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError> {
@@ -1653,8 +1740,9 @@ impl AudioCaptureStream {
         Self::start_with_opener_and_pipeline_cancellable(
             config,
             Some(cancel),
-            move |signal| open_default_cpal_input(signal, startup_timeout),
-            |format, _signal| AudioCapturePipeline::new(format.sample_rate, format.channels),
+            false,
+            move |signal| open_system_input(signal, startup_timeout),
+            |format, _| AudioCapturePipeline::new(format.sample_rate, format.channels),
         )
     }
 
@@ -1667,7 +1755,7 @@ impl AudioCaptureStream {
         F: FnOnce(Arc<CaptureSignal>) -> Result<(AudioStreamFormat, S), PlatformError> + Send + 'static,
         S: 'static,
     {
-        Self::start_with_opener_and_pipeline_cancellable(config, None, opener, |format, _signal| {
+        Self::start_with_opener_and_pipeline_cancellable(config, None, false, opener, |format, _signal| {
             AudioCapturePipeline::new(format.sample_rate, format.channels)
         })
     }
@@ -1685,12 +1773,13 @@ impl AudioCaptureStream {
             + 'static,
         S: 'static,
     {
-        Self::start_with_opener_and_pipeline_cancellable(config, None, opener, build_pipeline)
+        Self::start_with_opener_and_pipeline_cancellable(config, None, false, opener, build_pipeline)
     }
 
     fn start_with_opener_and_pipeline_cancellable<F, P, S>(
         config: AudioCaptureConfig,
         external_cancel: Option<Arc<AtomicBool>>,
+        mix_system: bool,
         opener: F,
         build_pipeline: P,
     ) -> Result<(Self, mpsc::Receiver<EncodedAudioFrame>), PlatformError>
@@ -1741,7 +1830,20 @@ impl AudioCaptureStream {
                     }
                     return;
                 }
-                let mut pipeline = match build_pipeline(&format, &worker_signal) {
+                let prepare = || {
+                    let pipeline = build_pipeline(&format, &worker_signal)?;
+                    if !mix_system {
+                        return Ok((pipeline, None));
+                    }
+                    let system = Arc::new(CaptureSignal {
+                        caller_cancelled: Arc::clone(&worker_signal.caller_cancelled),
+                        ..CaptureSignal::new_with_cancel(worker_signal.external_cancel.clone())
+                    });
+                    let (output, loopback) = open_system_input(Arc::clone(&system), config.startup_timeout)?;
+                    let mixer = SystemMixer::new(system, output.sample_rate, format.sample_rate)?;
+                    Ok((pipeline, Some((mixer, loopback))))
+                };
+                let (mut pipeline, mut mixed) = match prepare() {
                     Ok(pipeline) => pipeline,
                     Err(err) => {
                         drop(stream);
@@ -1794,7 +1896,8 @@ impl AudioCaptureStream {
                         std::mem::swap(&mut queue.chunks, &mut local_chunks);
                     }
 
-                    let Some(CaptureChunk { captured_at, first_sample_frame, stereo }) = local_chunks.pop_front()
+                    let Some(CaptureChunk { mut captured_at, first_sample_frame, mut stereo }) =
+                        local_chunks.pop_front()
                     else {
                         continue;
                     };
@@ -1842,7 +1945,14 @@ impl AudioCaptureStream {
                             "Resumed microphone capture encoding after privacy mute"
                         );
                     }
-                    let first_frame_captured_at = pending_pcm_captured_at.unwrap_or(captured_at);
+                    if let Some((mixer, _)) = &mut mixed {
+                        if mixer.signal.is_stopped() {
+                            worker_signal.fail("system audio stopped during mixed capture".into());
+                            break 'capture;
+                        }
+                        mixer.mix(&mut stereo, &mut captured_at, config.privacy.as_ref());
+                    }
+                    let first_frame_captured_at = pending_pcm_captured_at.unwrap_or(captured_at).min(captured_at);
                     let result = pipeline.push_stereo_f32(&stereo);
                     last_pipeline_captured_at = Some(captured_at);
                     let emitted_any = result.as_ref().is_ok_and(|frames| !frames.is_empty());
@@ -4040,6 +4150,7 @@ fn build_pulseaudio_playback_stream_params(sink_index: u32) -> pulseaudio::proto
 fn open_direct_pulseaudio_input(
     signal: Arc<CaptureSignal>,
     startup_timeout: Duration,
+    monitor: bool,
 ) -> Result<(AudioStreamFormat, ActiveInputStream), PlatformError> {
     use std::os::unix::net::UnixStream;
 
@@ -4051,7 +4162,7 @@ fn open_direct_pulseaudio_input(
     let cookie = pulseaudio::cookie_path_from_env().and_then(|p| std::fs::read(p).ok());
     let socket = UnixStream::connect(&socket_path)
         .map_err(|err| PlatformError::AudioUnavailable(format!("failed to connect to PulseAudio server: {err}")))?;
-    open_direct_pulseaudio_input_on_socket(socket, cookie, signal, startup_timeout)
+    open_direct_pulseaudio_input_on_socket(socket, cookie, signal, startup_timeout, monitor)
 }
 
 #[cfg(target_os = "linux")]
@@ -4060,9 +4171,8 @@ fn open_direct_pulseaudio_input_on_socket(
     cookie: Option<Vec<u8>>,
     signal: Arc<CaptureSignal>,
     startup_timeout: Duration,
+    monitor: bool,
 ) -> Result<(AudioStreamFormat, ActiveInputStream), PlatformError> {
-    use std::ffi::CString;
-
     if signal.is_cancelled() {
         return Err(PlatformError::Audio("audio input startup cancelled".into()));
     }
@@ -4084,17 +4194,41 @@ fn open_direct_pulseaudio_input_on_socket(
         .build()
         .map_err(|err| PlatformError::Audio(format!("failed to create PulseAudio runtime: {err}")))?;
 
-    let default_source_name = CString::new(pulseaudio::protocol::DEFAULT_SOURCE.to_bytes())
-        .map_err(|err| PlatformError::Audio(format!("invalid PulseAudio default source name: {err}")))?;
-    let query_timeout = remaining()?;
-    let source_info = rt
-        .block_on(async {
-            tokio::time::timeout(query_timeout, client_guard.client().source_info_by_name(default_source_name)).await
-        })
-        .map_err(|_| PlatformError::AudioUnavailable("timed out querying PulseAudio default input source".into()))?
-        .map_err(|err| PlatformError::AudioUnavailable(format!("no PulseAudio audio input device available: {err}")))?;
-
-    let (source_name, display_name) = validate_pulseaudio_source_info(&source_info)?;
+    let client = client_guard.client();
+    let (source_info, source_name, display_name) = rt.block_on(async {
+        if monitor {
+            let sink = tokio::time::timeout(
+                remaining()?,
+                client.sink_info_by_name(pulseaudio::protocol::DEFAULT_SINK.to_owned()),
+            )
+            .await
+            .map_err(|_| PlatformError::AudioUnavailable("default output query timed out".into()))?
+            .map_err(|_| PlatformError::AudioUnavailable("default output unavailable".into()))?;
+            let index =
+                sink.monitor_source_index.ok_or_else(|| PlatformError::AudioUnavailable("no output monitor".into()))?;
+            let source = tokio::time::timeout(remaining()?, client.source_info(index))
+                .await
+                .map_err(|_| PlatformError::AudioUnavailable("output monitor query timed out".into()))?
+                .map_err(|_| PlatformError::AudioUnavailable("output monitor unavailable".into()))?;
+            if source.index != index || source.monitor_of_sink_index != Some(sink.index) {
+                return Err(PlatformError::AudioUnavailable("unexpected output monitor".into()));
+            }
+            let name = source.name.to_string_lossy().into_owned();
+            Ok((source, name, None))
+        } else {
+            let source = tokio::time::timeout(
+                remaining()?,
+                client.source_info_by_name(pulseaudio::protocol::DEFAULT_SOURCE.to_owned()),
+            )
+            .await
+            .map_err(|_| PlatformError::AudioUnavailable("timed out querying PulseAudio default input source".into()))?
+            .map_err(|err| {
+                PlatformError::AudioUnavailable(format!("no PulseAudio audio input device available: {err}"))
+            })?;
+            let (name, display) = validate_pulseaudio_source_info(&source)?;
+            Ok((source, name, display))
+        }
+    })?;
     let params = build_pulseaudio_record_stream_params(source_info.index);
 
     let cb_signal = Arc::clone(&signal);
@@ -4214,7 +4348,7 @@ fn open_direct_pulseaudio_input_on_socket(
         _client: client_guard,
     };
 
-    if let Err(err) = signal.wait_for_first_callback(readiness_deadline) {
+    if !monitor && let Err(err) = signal.wait_for_first_callback(readiness_deadline) {
         drop(pa_stream);
         return Err(err);
     }
@@ -4463,6 +4597,52 @@ fn open_direct_pulseaudio_output_on_socket(
     ))
 }
 
+fn open_system_input(
+    signal: Arc<CaptureSignal>,
+    startup_timeout: Duration,
+) -> Result<(AudioStreamFormat, ActiveInputStream), PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        open_direct_pulseaudio_input(signal, startup_timeout, true)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if signal.is_cancelled() {
+            return Err(PlatformError::Audio("system audio startup cancelled".into()));
+        }
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or_else(|| PlatformError::AudioUnavailable("no default output device for loopback".into()))?;
+        #[cfg(target_os = "macos")]
+        if device.supports_input() {
+            return Err(PlatformError::AudioUnavailable("loopback requires an output-only device".into()));
+        }
+        let supported =
+            device.default_output_config().map_err(|err| map_cpal_startup_error("output", "query config for", err))?;
+        let format = AudioStreamFormat {
+            sample_rate: supported.sample_rate(),
+            channels: supported.channels(),
+            device_name: device_name(&device),
+        };
+        validate_sample_rate(format.sample_rate, "loopback")?;
+        validate_channels(format.channels, "loopback")?;
+        let stream = build_cpal_input_for_format(
+            &device,
+            supported.sample_format(),
+            supported.into(),
+            &signal,
+            Some(startup_timeout),
+        )?;
+        if !signal.begin_activation() || signal.is_cancelled() {
+            return Err(PlatformError::Audio("system audio startup cancelled".into()));
+        }
+        stream.play().map_err(|err| map_cpal_startup_error("loopback", "start", err))?;
+        Ok((format, ActiveInputStream::Cpal(stream)))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    Err(PlatformError::AudioUnavailable("system audio capture is unsupported on this platform".into()))
+}
+
 fn open_default_cpal_input(
     signal: Arc<CaptureSignal>,
     startup_timeout: Duration,
@@ -4473,7 +4653,7 @@ fn open_default_cpal_input(
     let readiness_deadline = startup_readiness_deadline(startup_timeout);
     #[cfg(target_os = "linux")]
     let host = match select_linux_audio_backend()? {
-        LinuxAudioBackend::DirectPulseAudio => return open_direct_pulseaudio_input(signal, startup_timeout),
+        LinuxAudioBackend::DirectPulseAudio => return open_direct_pulseaudio_input(signal, startup_timeout, false),
         LinuxAudioBackend::Cpal(host) => host,
     };
     #[cfg(not(target_os = "linux"))]
@@ -4739,6 +4919,36 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn mixed_audio_resamples_and_does_not_replay_buffered_system_audio_after_mute() {
+        use crate::privacy::{PolicyEdit, PolicyOrigin, Shield};
+        let policy = PrivacyPolicyHandle::default();
+        policy.update(PolicyEdit::SetShield(Shield::MuteMicOnCurtain, true), PolicyOrigin::Session).unwrap();
+        let signal = Arc::new(CaptureSignal::new());
+        let mut mixer = SystemMixer::new(Arc::clone(&signal), 24_000, OPUS_SAMPLE_RATE).unwrap();
+        let mut mic = [0.25; OPUS_FRAME_INTERLEAVED_SAMPLES];
+        signal.push_callback_chunk(vec![0.75; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+        mixer.mix(&mut mic, &mut Instant::now(), Some(&policy));
+        assert!(mic.iter().all(|sample| *sample == 0.5));
+        policy.update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+        signal.push_callback_chunk(vec![0.75; OPUS_FRAME_INTERLEAVED_SAMPLES]);
+        policy.update(PolicyEdit::SetCurtain(false), PolicyOrigin::Session).unwrap();
+        mic.fill(0.25);
+        mixer.mix(&mut mic, &mut Instant::now(), Some(&policy));
+        assert!(mic.iter().all(|sample| *sample == 0.125));
+    }
+
+    #[test]
+    fn silence_packets_decode_to_twenty_ms_of_silence() {
+        let mut decoder = OpusAudioDecoder::new().unwrap();
+        for _ in 0..5 {
+            let frame = EncodedAudioFrame::silence();
+            let samples = decoder.decode_packet(&frame.opus).unwrap();
+            assert_eq!(samples.len(), OPUS_FRAME_INTERLEAVED_SAMPLES);
+            assert!(samples.iter().all(|sample| sample.abs() < 0.0001));
+        }
+    }
 
     fn stereo_sine_frames(sample_rate: u32, freq_hz: f32, num_frames: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(num_frames * 2);
@@ -6948,7 +7158,9 @@ mod tests {
         let (server_handle, saw_no_move, saw_eof) = run_mock_pa_capture_server(server_sock, true);
         let (mut capture, mut rx) = AudioCaptureStream::start_with_opener(
             AudioCaptureConfig { startup_timeout: Duration::from_secs(2), ..AudioCaptureConfig::default() },
-            move |signal| open_direct_pulseaudio_input_on_socket(client_sock, None, signal, Duration::from_secs(2)),
+            move |signal| {
+                open_direct_pulseaudio_input_on_socket(client_sock, None, signal, Duration::from_secs(2), false)
+            },
         )
         .expect("direct PulseAudio capture failed to start against mock server");
         assert!(saw_no_move.load(Ordering::Acquire), "CreateRecordStream did not set no_move=true");
@@ -6967,7 +7179,7 @@ mod tests {
         let silent_err = AudioCaptureStream::start_with_opener(
             AudioCaptureConfig { startup_timeout: Duration::from_millis(150), ..AudioCaptureConfig::default() },
             move |signal| {
-                open_direct_pulseaudio_input_on_socket(silent_client, None, signal, Duration::from_millis(150))
+                open_direct_pulseaudio_input_on_socket(silent_client, None, signal, Duration::from_millis(150), false)
             },
         )
         .err()
@@ -7240,6 +7452,7 @@ mod tests {
             AudioCaptureStream::start_with_opener_and_pipeline_cancellable(
                 AudioCaptureConfig { startup_timeout: Duration::from_secs(5), ..Default::default() },
                 Some(cap_cancel_for_start),
+                false,
                 move |signal| {
                     let _ = cap_paused_tx.send(());
                     let _ = cap_resume_rx.recv();
@@ -7462,6 +7675,7 @@ mod tests {
             AudioCaptureStream::start_with_opener_and_pipeline_cancellable(
                 AudioCaptureConfig { startup_timeout: Duration::from_secs(5), ..Default::default() },
                 Some(cancel_for_start),
+                false,
                 move |signal| {
                     let (meta, stream) = open_candidates_with_cancellation(
                         "input",

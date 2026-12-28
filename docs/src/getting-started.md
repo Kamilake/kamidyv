@@ -295,15 +295,14 @@ opendyv exec "move 640,360" --dry-run
 ```
 
 Run a live session in `--dry-run` mode, so you can watch the commands Skydive
-sends before you let it control input. Live sessions share your screen and also
-capture from your default microphone (and play assistant audio) whenever the
-peer accepts audio. The example disables audio. The default endpoint has
+sends before you let it control input. `run` shares your screen and defaults
+to microphone capture when the peer accepts audio. The example sends silence
+without opening the microphone. The default endpoint has
 [rejected offers without audio](troubleshooting.md#live-session-rejected-before-sessioncreated).
-If that happens, retry without `--no-audio` only if you want to share audio.
 For a local test, use the [mock peer](mock-server.md#full-loopback-webrtc-peer).
 
 ```sh
-opendyv run "Describe what is on my screen" --dry-run --no-audio
+opendyv run "Describe what is on my screen" --dry-run --audio-source silence
 ```
 
 During a session, type follow-up prompts on stdin. Enter `/clear` to clear the
@@ -311,7 +310,7 @@ overlay annotations, `/audio-clear` to flush queued assistant audio playback, or
 `/quit` (or `/exit`) to end the session. When Skydive asks you to confirm an
 action outside `--dry-run`, reply `y` followed by the code in the prompt, or
 `n`; see [CLI and GUI](cli.md#opendyv-run-prompt). Drop `--dry-run` once the
-commands look right, and drop `--no-audio` when you want live voice audio. On
+commands look right, and use `--audio-source microphone` for live voice audio. On
 Wayland, screen sharing can prompt even in dry run. Live control can
 prompt separately for [input permission](platforms.md#portal-and-eis).
 

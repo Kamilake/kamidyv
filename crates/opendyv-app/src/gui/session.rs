@@ -88,7 +88,8 @@ impl View {
             SessionEvent::PrivacyAudit { kind, action, label, .. } => {
                 format!("Privacy: {}", privacy_audit_line(&kind, &action, label.as_deref(), None))
             }
-            SessionEvent::Action { .. }
+            SessionEvent::Paused(_)
+            | SessionEvent::Action { .. }
             | SessionEvent::CommandResult { .. }
             | SessionEvent::TaskFinished { .. }
             | SessionEvent::Ended { .. } => return,

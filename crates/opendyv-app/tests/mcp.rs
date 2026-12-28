@@ -40,6 +40,7 @@ struct Client {
     lines: Lines<BufReader<ChildStdout>>,
     peer: MockPeer,
     server: MockServer,
+    explicit_off: bool,
     progress: Vec<String>,
 }
 
@@ -69,7 +70,7 @@ impl Client {
             .spawn()
             .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut client = Self { child, lines, peer, server, progress: vec![] };
+        let mut client = Self { child, lines, peer, server, explicit_off, progress: vec![] };
         client.send(json!({"id":1,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{"elicitation":{}},"clientInfo":{"name":"test","version":"1"}
         }})).await;
@@ -127,7 +128,7 @@ impl Client {
         assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), *data);
         assert_eq!(data["outcome"], outcome, "{msg}");
         assert_eq!(result["isError"], outcome != "finished");
-        assert_eq!(self.peer.observation().offered_audio, vec![false]);
+        assert_eq!(self.peer.observation().offered_audio, vec![!self.explicit_off]);
         assert!(self.progress.iter().any(|s| s == "stopping"));
         data.clone()
     }
@@ -177,6 +178,7 @@ async fn stdio_lists_the_tools_and_rejects_overrides_before_connecting() {
         "launch",
         "live",
         "audio",
+        "audio_source",
         "no_audio",
         "video",
         "backend_url",
@@ -229,11 +231,15 @@ async fn stdio_lists_the_tools_and_rejects_overrides_before_connecting() {
 }
 
 #[tokio::test]
-async fn default_audio_off_progress_and_dry_run_confirmation_until_task_finish() {
+async fn default_audio_silence_progress_and_dry_run_confirmation_until_task_finish() {
     let mut client = Client::start(false).await;
     client.call(10, json!({"prompt":"/quit"})).await;
     let prompt = client.peer.wait_for_received(1, WAIT).await.unwrap();
     assert!(matches!(prompt,ClientEvent::InputTextAppend {text,..} if text == "/quit"));
+    client.peer.wait_until(WAIT, |obs| obs.audio.first().is_some_and(|audio| audio.frames >= 5)).await.unwrap();
+    let observed = client.peer.observation();
+    assert_eq!(observed.audio[0].error_count, 0);
+    assert!(observed.audio[0].last_peak_amplitude.unwrap() < 0.0001);
     client
         .peer
         .act(vec![

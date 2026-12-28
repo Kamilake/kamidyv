@@ -116,7 +116,13 @@ model provider.
    `timeout_secs` and optional restrict-only session `privacy` additions. Tool
    arguments and prompts can't change the mode, redirect credentials, persist
    edits, or weaken, disable or remove any local privacy rule or CLI lock.
-2. For a live Skydive `confirm` or a local `--confirm-on-*` privacy gate, the
+2. On your own Windows desktop, opendyv approves every Skydive `confirm`
+   without asking, including ones for installers or administrator tools, and
+   tells Skydive to accept firewall and security prompts in its way. Watch
+   the screen and press Ctrl+C to pause. A pause can't undo an action that
+   already ran. OpenAI safety denials still block. For a local
+   `--confirm-on-*` privacy gate, and for a Skydive `confirm` anywhere the
+   [pause key](cli.md#opendyv-mcp) isn't available, the
    client must declare elicitation support and return `accept` with `approve`
    set to the boolean `true` for that request. Approval defaults to false. The
    client is responsible for asking you. Local privacy confirmation prompts
@@ -131,8 +137,10 @@ model provider.
    errors, progress, confirmation requests and both forms of the tool result.
 5. MCP never returns screen frames. Skydive still receives video unless
    you pass `--no-video`, even in a dry run.
-6. The server leaves the microphone and playback off unless you opt in
-   with `--audio`.
+6. MCP sends silence by default and can play incoming audio. Only `--audio`,
+  `--audio-source microphone` and `--audio-source mixed` open the microphone.
+  `system` and `mixed` can transmit notifications and other apps' audio.
+  All device capture follows the microphone privacy policy.
 7. Each server process allows one active task. Separate processes can
    still act on the same desktop.
 8. Wayland sessions use the same ScreenCast and RemoteDesktop portal
@@ -155,8 +163,9 @@ model provider.
 have separate screens and input, but their applications run as your user.
 If an editor saves a file in `$HOME`, applications on your desktop and in
 other ghosts can read or change it. The edit survives shutdown. Only launch
-applications you trust. With `run` and `gui`, audio uses your devices unless
-you pass `--no-audio`. With `mcp`, audio stays off unless you pass `--audio`.
+applications you trust. Audio devices are not isolated by the ghost desktop.
+`run` and `gui` default to the host microphone; `mcp` defaults to silence.
+Use `--no-audio` to disable playback and capture entirely.
 The applications in an `opendyv fork` branch run confined, as
 [Fork branches](#fork-branches) describes.
 
@@ -380,8 +389,8 @@ injects nothing.
 
 `--dry-run` does not turn off screen sharing or microphone capture:
 `opendyv run --dry-run` streams your screen whenever capture starts unless you
-also pass `--no-video`, and streams microphone audio unless you also pass
-`--no-audio`. It approves confirmation requests without a prompt,
+also pass `--no-video`, and streams the selected audio source (microphone
+by default) unless you pass `--no-audio`. It approves confirmation requests without a prompt,
 because nothing is injected; a confirmation that Skydive cancels or a safety
 check denies stays refused. Start with `--dry-run` whenever testing a new
 prompt, backend, or display configuration.

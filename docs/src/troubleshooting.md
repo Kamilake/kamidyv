@@ -15,6 +15,9 @@ the server's `code`, `message`, and `param`, and you can use the
 [mock server](mock-server.md) to test the client offline.
 
 The same endpoint rejected offers without an audio media section with HTTP 400.
+For `invalid_offer` with `Offer did not have an audio media section.`, replace
+`--no-audio` with `--audio-source silence` (the MCP default). This negotiates
+audio and sends silent Opus packets without accessing the microphone.
 `--no-audio` intentionally omits that section and remains suitable for the lab.
 
 ## Visual replies without sound
