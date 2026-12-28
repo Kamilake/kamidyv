@@ -1,0 +1,132 @@
+name: windows release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# Parallel runs would pick the same version.
+concurrency:
+  group: windows-release
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    name: build
+    if: github.repository == 'Kamilake/kamidyv' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/install-rust
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: ./.github/actions/setup-windows-linker
+
+      # Runs before the version changes so every release shares one cache key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+
+      - name: Set the release version
+        id: version
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          manifest = Path("Cargo.toml")
+          lock = Path("Cargo.lock")
+          text = manifest.read_text(encoding="utf-8")
+          major, minor, patch = tomllib.loads(text)["workspace"]["package"]["version"].split(".")
+          tags = subprocess.check_output(["git", "ls-remote", "--tags", "--refs", "origin"], text=True)
+          released = re.findall(rf"refs/tags/v{major}\.{minor}\.(\d+)$", tags, re.MULTILINE)
+          version = f"{major}.{minor}.{max([int(patch), *(int(p) + 1 for p in released)])}"
+
+          text, count = re.subn(r'(\[workspace\.package\]\nversion = ")[^"]+', rf"\g<1>{version}", text)
+          if count != 1:
+              raise SystemExit("workspace version not found in Cargo.toml")
+          manifest.write_text(text, encoding="utf-8")
+          locked = re.sub(r'(name = "opendyv-[a-z]+"\nversion = ")[^"]+', rf"\g<1>{version}", lock.read_text(encoding="utf-8"))
+          lock.write_text(locked, encoding="utf-8")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+          print(version)
+
+      - run: cargo build --profile dist --locked --target "$TARGET" --bin opendyv
+
+      - name: Package the archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          archive="opendyv-$VERSION-$TARGET"
+          mkdir -p "dist/$archive"
+          cp "target/$TARGET/dist/opendyv.exe" README.md LICENSE NOTICE "dist/$archive/"
+          cd dist
+          7z a -tzip "$archive.zip" "$archive"
+          sha256sum --text "$archive.zip" > SHA256SUMS
+
+      - name: Check the packaged executable
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python .github/scripts/check_windows_release.py "$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-release
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-release
+          path: dist
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # A re-run can publish after a newer version.
+          newest=$( { gh release list --limit 100 --json tagName --jq '.[].tagName'; echo "v$VERSION"; } | sort -V | tail -n 1)
+          latest=false
+          if [ "$newest" = "v$VERSION" ]; then latest=true; fi
+          gh release create "v$VERSION" dist/*.zip dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes --latest="$latest"
