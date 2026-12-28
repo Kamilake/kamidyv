@@ -1279,6 +1279,29 @@ mod tests {
     }
 
     #[test]
+    fn desktop_width_presets_respect_explicit_caps() {
+        let defaults = options(&[]);
+        for (width, height, expected) in [
+            (5120, 1440, 3840),
+            (3440, 1440, 3136),
+            (3840, 2160, 2560),
+            (2560, 1440, 2560),
+            (1920, 1080, 1920),
+            (3440, 2160, 1280),
+        ] {
+            assert_eq!(defaults.capture_width(width, height, true), expected, "{width}x{height}");
+        }
+        assert_eq!(defaults.capture_width(1920, 1080, false), 1280);
+        let launcher = RunOptions { launcher: true, ..defaults };
+        assert_eq!(launcher.capture_width(1920, 1080, true), 1280);
+        for cap in [0, 800, 1280, 3840] {
+            let explicit = options(&["--max-width", &cap.to_string()]);
+            assert_eq!(explicit.capture_width(3440, 1440, true), cap);
+            assert_eq!(explicit.capture_width(1920, 1080, false), cap);
+        }
+    }
+
+    #[test]
     fn registration_controls_media_and_live_input() {
         let defaults = options(&[]);
         assert!(!defaults.no_audio && !defaults.dry_run && !defaults.no_video && defaults.ghost.is_none());

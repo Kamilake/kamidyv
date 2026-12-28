@@ -320,13 +320,23 @@ session ends the run.
   `high`, `xhigh`, `2xhigh`, `3xhigh`, or `max`; default `medium`). Any other
   value is rejected.
 - `--fps <N>`: target capture frames per second (default `4`).
-- `--max-width <PX>`: maximum encoded screen width in pixels (default `1280`).
-  Raise it when Skydive misreads small text or misses small controls. In live
-  tests on 2026-12-28 with a 3440x1440 monitor, the default endpoint accepted
-  `3136` (3136x1312) and closed the session right after connecting at `3152`
-  (3152x1320) and above. The limit may depend on the whole frame size, so a
-  taller monitor may need a smaller width.
-  `0` removes this cap, values below `16` count as `16`, and the H.264 level
+- `--max-width <PX>`: maximum encoded screen width in pixels. When omitted,
+  `run` and `mcp` select a preset at the start of each desktop session:
+
+  | Display | Default video at 4 fps |
+  | --- | --- |
+  | 5120x1440 | 3840x1080 |
+  | 3440x1440 | 3136x1312 |
+  | 3840x2160 | 2560x1440 |
+  | 2560x1440, 2560x1080, 1920x1200, 1920x1080, 1600x900, 1366x768 | Native resolution |
+  | Other displays, GUI and ghost sessions | Up to 1280 pixels wide |
+
+  The ultrawide presets come from [live video tests](protocol.md#ultrawide-video-reception),
+  not a guaranteed service limit. Width caps round down to even pixels;
+  height rounds to the nearest even pixel. Use `3096` (3096x1296) for an
+  exact 43:18 ratio on a 3440x1440 display.
+  An explicit value always overrides the preset. `0` removes this cap,
+  values from `1` to `15` count as `16`, and the H.264 level
   and encoder limits apply either way. Pointer commands address pixels of the
   encoded picture, and `opendyv` moves the pointer to the desktop point under them.
 - `--dry-run`: log incoming commands without executing real pointer or keyboard

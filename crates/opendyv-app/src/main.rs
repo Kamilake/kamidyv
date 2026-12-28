@@ -281,9 +281,9 @@ struct SessionFlags {
     /// Target capture FPS
     #[arg(long, default_value_t = 4)]
     fps: u32,
-    /// Max encoded screen width in pixels
-    #[arg(long, default_value_t = 1280)]
-    max_width: u32,
+    /// Max encoded screen width in pixels (desktop preset or 1280; 0 removes the width cap)
+    #[arg(long)]
+    max_width: Option<u32>,
     /// Do not execute real mouse/keyboard actions; log commands only
     #[arg(long)]
     dry_run: bool,
@@ -1682,7 +1682,7 @@ mod tests {
         assert!(opts.no_discovery);
         assert_eq!(opts.model.as_deref(), Some("example"));
         assert_eq!(opts.reasoning_effort, Some(ReasoningEffort::High));
-        assert_eq!((opts.fps, opts.max_width), (6, 800));
+        assert_eq!((opts.fps, opts.max_width), (6, Some(800)));
         assert!(opts.dry_run && opts.no_video && opts.no_audio && opts.audio_summary && opts.send_telemetry_reports);
         assert!(!opts.outbound_audio_summary);
         assert_eq!(opts.ice_servers.unwrap(), ["stun:localhost:3478"]);

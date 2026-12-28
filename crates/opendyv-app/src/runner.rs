@@ -95,7 +95,7 @@ pub struct RunOptions {
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub fps: u32,
-    pub max_width: u32,
+    pub max_width: Option<u32>,
     pub dry_run: bool,
     pub no_video: bool,
     pub desktop_overlay: bool,
@@ -115,6 +115,24 @@ pub struct RunOptions {
     /// Only `opendyv mcp` sets it: let the local user's Ctrl+C pause a live task.
     pub pause_keys: bool,
     pub pause: Option<watch::Receiver<bool>>,
+}
+
+impl RunOptions {
+    pub(crate) fn capture_width(&self, width: u32, height: u32, on_desktop: bool) -> u32 {
+        if let Some(cap) = self.max_width {
+            return cap;
+        }
+        if self.launcher || !on_desktop {
+            return 1280;
+        }
+        match (width, height) {
+            (5120, 1440) => 3840,
+            (3440, 1440) => 3136,
+            (3840, 2160) => 2560,
+            (1366, 768) | (1600, 900) | (1920, 1080 | 1200) | (2560, 1080 | 1440) => width,
+            _ => 1280,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -6653,8 +6671,9 @@ async fn run_on_desktop(
     } else {
         None
     };
+    let max_width = opts.capture_width(config.display.width, config.display.height, on_desktop);
     let meta = SessionBindMeta {
-        max_width: opts.max_width,
+        max_width,
         video_enabled: !opts.no_video,
         is_ghost: !on_desktop,
         ghost_dbus,
@@ -6751,7 +6770,7 @@ async fn run_on_desktop(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(config, preview, annotations, provider, lens, opts.max_width, fps, cancel),
+        move |cancel| SessionCapture::open(config, preview, annotations, provider, lens, max_width, fps, cancel),
         async |shutdown| {
             SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await

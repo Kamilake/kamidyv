@@ -124,6 +124,41 @@ the receiver. Spoken replies remain unverified for this interaction mode.
 The `--audio-summary` flag on `run` and `gui` reports local receive and playback
 counts at disconnect. It adds no DataChannel events.
 
+### Ultrawide video reception
+
+On 2026-12-28 the default endpoint returned the correct color of a random
+rectangle in a synthetic H.264 picture at the following boundaries. Each
+trial used a fresh session, the same color-neutral prompt and a repeated
+keyframe at 4 fps. No desktop, microphone or input executor was opened.
+`input.accepted` alone was not evidence of video reception: some sessions
+acknowledged the prompt and then closed after the first frame, with no
+video-timestamped telemetry. Both sides of each boundary were retested.
+
+| Source | Largest successful picture with even rounding | Next picture (closed) | Largest exact ratio | Next exact ratio (closed) |
+| --- | --- | --- | --- | --- |
+| 3440x1440 (43:18) | 3136x1312 | 3138x1314 | 3096x1296 | 3182x1332 |
+| 5120x1440 (32:9) | 3840x1080 | 3842x1080 | 3840x1080 | 3904x1098 |
+
+The 3440 sweep started at 3072 (success) and 3440 (closed), then tested
+every even width from 3136 through 3152. Caps 3136 and 3137 both produced
+3136x1312. The 5120 sweep started at 3584 and 3840 (success). The app's
+OpenH264 path caps the long edge at 3840, so an independent libx264 probe
+checked 3840 (success) and 5120, 4096, 3904, 3872, 3856, 3848 and 3842
+(closed). An odd cap of 3841 also produced 3840x1080. A larger app cap
+on this source still sends 3840x1080, not the failing picture.
+
+Reproduce from the workspace root (the last command needs FFmpeg with
+libx264). Omit `--live` for local encoding only. Live trials use the signed-in
+account. `MATCH` means a correct color reply, `CLOSED` a disconnect, not
+an explicit size error. These measurements do not establish the server's
+internal limit or the resolution retained for inference.
+
+```sh
+cargo run -p opendyv-app --example resolution_probe -- --live 3440 3096 3136 3137 3138 3182
+cargo run -p opendyv-app --example resolution_probe -- --live 5120 3584 3840
+cargo run -p opendyv-app --example resolution_probe -- --live --x264 5120 3840 3841 3842 3904
+```
+
 ## 4. DataChannel JSON Events (`SkydiveAppEvent`)
 
 ### Server -> Client
