@@ -3,6 +3,21 @@
 [![CI](https://github.com/OttoOps/opendyv/actions/workflows/ci.yml/badge.svg)](https://github.com/OttoOps/opendyv/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+> **A note on reuse**
+>
+> Kamidyv is a personal, public fork of [opendyv](https://github.com/OttoOps/opendyv).
+> I make all my original modifications and additions available under the same
+> [Apache License 2.0](LICENSE) as the upstream project.
+>
+> Everyone, including the upstream maintainers, is welcome to use, modify,
+> extract, cherry-pick, integrate, redistribute, or build on my contributions
+> under the terms of that license. You don't need to ask my permission, notify
+> me, wait for a pull request, or contribute anything back.
+>
+> I hope that anything useful I build here finds its way to wherever it can
+> help people, whether that's upstream, another open-source project, or
+> something entirely different.
+
 opendyv is a native Rust client for OpenAI Skydive on Linux (Wayland and X11),
 Windows and macOS. Share your screen, speak or type a prompt and follow
 Skydive's annotations. You choose whether it can use your mouse and keyboard.
