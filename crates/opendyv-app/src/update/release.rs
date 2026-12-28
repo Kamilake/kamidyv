@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::stable;
 
-const DEFAULT_RELEASES: &str = "https://github.com/OttoOps/opendyv/releases";
+const DEFAULT_RELEASES: &str = "https://github.com/Kamilake/kamidyv/releases";
 const MAX_REDIRECTS: usize = 5;
 const MAX_SUMS: usize = 1024 * 1024;
 

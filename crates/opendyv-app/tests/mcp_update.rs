@@ -30,7 +30,7 @@ const GH: &str = r#"#!/bin/sh
 case "$*" in
   --version) echo "gh version 2.49.0" ;;
   "auth token --hostname github.com") echo synthetic ;;
-  "attestation verify "*" -R OttoOps/opendyv --hostname github.com") exit 0 ;;
+    "attestation verify "*" -R Kamilake/kamidyv --hostname github.com") exit 0 ;;
   *) exit 3 ;;
 esac
 "#;
@@ -264,7 +264,7 @@ async fn an_agent_checks_dismisses_and_installs_a_standalone_update() {
     assert_eq!(updated["installed"], CURRENT);
     assert_eq!(updated["latest"], NEWER);
     assert_eq!(updated["restart_required"], true);
-    assert_eq!(updated["provenance"], json!(["Verified build provenance for OttoOps/opendyv."]));
+    assert_eq!(updated["provenance"], json!(["Verified build provenance for Kamilake/kamidyv."]));
     assert!(updated["message"].as_str().unwrap().contains("Restart the opendyv MCP server"), "{updated}");
     assert_eq!(install.version(), format!("opendyv {NEWER}"));
     assert_eq!(install.entries(), 1, "the update left files beside the binary");

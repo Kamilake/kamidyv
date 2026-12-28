@@ -110,12 +110,12 @@ pub(super) async fn provenance(
     ensure!(!token.stdout.trim_ascii().is_empty(), "gh auth returned no token for github.com");
     let result = output(
         stop,
-        gh().args(["attestation", "verify"]).arg(archive).args(["-R", "OttoOps/opendyv", "--hostname", "github.com"]),
+        gh().args(["attestation", "verify"]).arg(archive).args(["-R", "Kamilake/kamidyv", "--hostname", "github.com"]),
     )
     .await
     .context("cannot run gh attestation verify")?;
     ensure!(result.status.success(), "build provenance verification failed (gh attestation verify)");
-    note("Verified build provenance for OttoOps/opendyv.");
+    note("Verified build provenance for Kamilake/kamidyv.");
     Ok(())
 }
 

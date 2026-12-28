@@ -230,7 +230,7 @@ case "$*" in
       ambiguous) echo private >&2; exit 1 ;;
       *) echo 'could not find key "user"' >&2; exit 1 ;;
     esac ;;
-  "attestation verify "*" -R OttoOps/opendyv --hostname github.com")
+    "attestation verify "*" -R Kamilake/kamidyv --hostname github.com")
     [ "$GH_HOST" = github.com ] && [ -s "$3" ] || exit 2
     echo private >&2
     exit "${VERIFY:-0}" ;;
