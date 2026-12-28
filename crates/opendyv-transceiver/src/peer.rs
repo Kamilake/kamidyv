@@ -809,7 +809,7 @@ impl Drop for TransceiverPeer {
 
 impl TransceiverPeer {
     /// Creates the WebRTC peer connection matching `SkydiveTransceiver.LocalPeer`:
-    /// - Video track `"screen"` with H.264 (`packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e01f`)
+    /// - Video track `"screen"` with H.264 (`packetization-mode=1;level-asymmetry-allowed=1;profile-level-id=42e033`)
     /// - Audio track with Opus 48 kHz stereo
     /// - Ordered DataChannel with an empty label
     pub async fn create(config: PeerConfig) -> Result<Self, TransceiverError> {
@@ -849,7 +849,7 @@ impl TransceiverPeer {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90_000,
             channels: 0,
-            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e033".to_owned(),
             rtcp_feedback: vec![],
         };
 

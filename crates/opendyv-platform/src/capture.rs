@@ -28,11 +28,14 @@ mod wayland_pipewire;
 const MIN_ENCODED_DIM: u32 = 16;
 const OPENH264_MAX_LONG_EDGE: u32 = 3840;
 const OPENH264_MAX_SHORT_EDGE: u32 = 2160;
-/// ITU-T H.264 Table A-1 / Annex A.3.1 Level 3.1 limits, matching Skydive's SDP `profile-level-id=42e01f`.
+/// ITU-T H.264 Table A-1 Level 5.1 limits, matching the offered SDP `profile-level-id=42e033`.
+const H264_LEVEL_5_1_MAX_MACROBLOCKS: u64 = 36_864;
+const H264_LEVEL_5_1_MAX_MBPS: u64 = 983_040;
+/// Level 3.1 limits. Frames that fit them are still encoded at Level 3.1.
 const H264_LEVEL_3_1_MAX_MACROBLOCKS: u64 = 3_600;
 const H264_LEVEL_3_1_MAX_MBPS: u64 = 108_000;
-/// `PicWidthInMbs^2 <= MaxFS * 8` and `PicHeightInMbs^2 <= MaxFS * 8` (`floor(sqrt(3600 * 8)) = 169` MBs = 2704 px).
-const H264_LEVEL_3_1_MAX_AXIS_PX: u32 = 169 * 16;
+/// `PicWidthInMbs^2 <= MaxFS * 8` and `PicHeightInMbs^2 <= MaxFS * 8` (`floor(sqrt(3600 * 8)) = 169`).
+const H264_LEVEL_3_1_MAX_AXIS_MBS: u64 = 169;
 const MIN_TARGET_BITRATE_BPS: u32 = 250_000;
 const MAX_TARGET_BITRATE_BPS: u32 = 8_000_000;
 const CLOSED_WINDOW_CHECKS: Duration = Duration::from_secs(1);
@@ -93,8 +96,8 @@ pub struct H264SpsInfo {
 
 impl H264SpsInfo {
     /// Returns `true` when this SPS matches Constrained Baseline profile (`profile_idc == 66`,
-    /// `constraint_set1_flag == 1`) at or below Level 3.1 (`level_idc <= 31`), compatible with
-    /// Skydive's advertised SDP `profile-level-id=42e01f`.
+    /// `constraint_set1_flag == 1`) at or below Level 3.1 (`level_idc <= 31`), as
+    /// `profile-level-id=42e01f` requires.
     pub const fn is_compatible_with_42e01f(&self) -> bool {
         self.profile_idc == 66 && (self.constraint_flags & 0x40) != 0 && self.level_idc <= 31
     }
@@ -1188,8 +1191,8 @@ fn resolve_capture_target(discovery: &DisplayDiscovery, target: &CaptureTarget) 
 }
 
 /// Computes even H.264 YUV420 target dimensions (`>= 16`) preserving source aspect ratio while
-/// respecting `max_width` (0 disables width capping) and staying within H.264 Level 3.1
-/// (`profile-level-id=42e01f`: MaxFS <= 3,600 macroblocks, MaxMBPS <= 108,000 macroblocks/s)
+/// respecting `max_width` (0 disables width capping) and staying within H.264 Level 5.1
+/// (`profile-level-id=42e033`: MaxFS <= 36,864 macroblocks, MaxMBPS <= 983,040 macroblocks/s)
 /// and OpenH264's encoder bounds.
 fn compute_encoded_dimensions(
     src_w: u32,
@@ -1213,15 +1216,9 @@ fn compute_encoded_dimensions(
     };
 
     let (limit_w, limit_h) = if src_w >= src_h {
-        (
-            OPENH264_MAX_LONG_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-            OPENH264_MAX_SHORT_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-        )
+        (OPENH264_MAX_LONG_EDGE, OPENH264_MAX_SHORT_EDGE)
     } else {
-        (
-            OPENH264_MAX_SHORT_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-            OPENH264_MAX_LONG_EDGE.min(H264_LEVEL_3_1_MAX_AXIS_PX),
-        )
+        (OPENH264_MAX_SHORT_EDGE, OPENH264_MAX_LONG_EDGE)
     };
     if f64::from(src_w) * scale > f64::from(limit_w) {
         scale = scale.min(f64::from(limit_w) / f64::from(src_w));
@@ -1234,9 +1231,9 @@ fn compute_encoded_dimensions(
     let mut target_w = round_even_clamped(f64::from(src_w) * scale, MIN_ENCODED_DIM, max_even_w);
     let mut target_h = round_even_clamped(f64::from(src_h) * scale, MIN_ENCODED_DIM, limit_h);
 
-    // Enforce H.264 Level 3.1 macroblock and macroblocks-per-second budgets so the encoded stream
-    // never exceeds Skydive's negotiated SDP `profile-level-id=42e01f`.
-    let max_mbs = H264_LEVEL_3_1_MAX_MACROBLOCKS.min(H264_LEVEL_3_1_MAX_MBPS / u64::from(fps.max(1))).max(1);
+    // Enforce H.264 Level 5.1 macroblock and macroblocks-per-second budgets so the encoded stream
+    // never exceeds the offered SDP `profile-level-id=42e033`.
+    let max_mbs = H264_LEVEL_5_1_MAX_MACROBLOCKS.min(H264_LEVEL_5_1_MAX_MBPS / u64::from(fps.max(1))).max(1);
     let macroblocks = |w: u32, h: u32| u64::from(w.div_ceil(16)).saturating_mul(u64::from(h.div_ceil(16)));
 
     if macroblocks(target_w, target_h) > max_mbs {
@@ -1247,7 +1244,7 @@ fn compute_encoded_dimensions(
         target_w = round_even_clamped(f64::from(src_w) * scale, MIN_ENCODED_DIM, max_even_w);
         target_h = round_even_clamped(f64::from(src_h) * scale, MIN_ENCODED_DIM, limit_h);
 
-        // Step down cleanly if macroblock ceiling rounding still exceeds the Level 3.1 budget.
+        // Step down cleanly if macroblock ceiling rounding still exceeds the Level 5.1 budget.
         while macroblocks(target_w, target_h) > max_mbs && (target_w > MIN_ENCODED_DIM || target_h > MIN_ENCODED_DIM) {
             if target_w >= target_h && target_w > MIN_ENCODED_DIM {
                 target_w = (target_w - 2).max(MIN_ENCODED_DIM);
@@ -1281,13 +1278,25 @@ fn target_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     raw.clamp(f64::from(MIN_TARGET_BITRATE_BPS), f64::from(MAX_TARGET_BITRATE_BPS)) as u32
 }
 
+fn encoder_level(width: u32, height: u32, fps: u32) -> Level {
+    let (w, h) = (u64::from(width.div_ceil(16)), u64::from(height.div_ceil(16)));
+    if w * h <= H264_LEVEL_3_1_MAX_MACROBLOCKS
+        && w * h * u64::from(fps.max(1)) <= H264_LEVEL_3_1_MAX_MBPS
+        && w.max(h) <= H264_LEVEL_3_1_MAX_AXIS_MBS
+    {
+        Level::Level_3_1
+    } else {
+        Level::Level_5_1
+    }
+}
+
 fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> Result<Encoder, PlatformError> {
     let bitrate = target_bitrate_bps(width, height, fps);
     let intra_period = u32::try_from(keyframe_interval).unwrap_or(u32::MAX);
 
     // CameraVideoRealTime permits `scene_change_detect(false)` (OpenH264 forces scene-change IDRs
     // on in ScreenContentRealTime), giving a strictly deterministic IDR cadence (0, N, 2N, ...)
-    // alongside Baseline profile + Level 3.1 compatible with Skydive's SDP `profile-level-id=42e01f`.
+    // alongside a Baseline profile compatible with the offered SDP `profile-level-id=42e033`.
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bitrate))
         .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
@@ -1295,7 +1304,7 @@ fn build_encoder(width: u32, height: u32, fps: u32, keyframe_interval: u64) -> R
         .usage_type(UsageType::CameraVideoRealTime)
         .rate_control_mode(RateControlMode::Quality)
         .profile(Profile::Baseline)
-        .level(Level::Level_3_1)
+        .level(encoder_level(width, height, fps))
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .adaptive_quantization(false)
         .background_detection(false)
@@ -3295,33 +3304,31 @@ mod tests {
     }
 
     #[test]
-    fn encoded_dimensions_enforce_even_bounds_aspect_ratio_and_level_3_1() {
+    fn encoded_dimensions_enforce_even_bounds_aspect_ratio_and_level_5_1() {
         assert_eq!(compute_encoded_dimensions(1280, 720, 1280, 4).unwrap(), (1280, 720));
         assert_eq!(compute_encoded_dimensions(1920, 1080, 1280, 4).unwrap(), (1280, 720));
         assert_eq!(compute_encoded_dimensions(2560, 1440, 1280, 4).unwrap(), (1280, 720));
         assert_eq!(compute_encoded_dimensions(1366, 768, 1280, 4).unwrap(), (1280, 720));
 
-        // 16:10 1280x800 @ 4fps exceeds Level 3.1's 3,600 MB limit (80x50=4,000), so it scales
-        // down cleanly to fit within 3,600 MBs while preserving aspect ratio.
-        let (w1610, h1610) = compute_encoded_dimensions(1280, 800, 1280, 4).unwrap();
-        assert_eq!(w1610 % 2, 0);
-        assert_eq!(h1610 % 2, 0);
-        assert!(w1610.div_ceil(16) * h1610.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
-        assert!(((w1610 as f64 / h1610 as f64) - (1280.0 / 800.0)).abs() < 0.02);
+        assert_eq!(compute_encoded_dimensions(1280, 800, 1280, 4).unwrap(), (1280, 800));
+        assert_eq!(compute_encoded_dimensions(3440, 1440, 1280, 4).unwrap(), (1280, 536));
+        assert_eq!(compute_encoded_dimensions(3440, 1440, 3440, 4).unwrap(), (3440, 1440));
+        assert_eq!(compute_encoded_dimensions(3840, 240, 3840, 4).unwrap(), (3840, 240));
+        assert_eq!(compute_encoded_dimensions(240, 3840, 3840, 4).unwrap(), (240, 3840));
 
-        // High fps (60 fps) respects Level 3.1's 108,000 MB/s budget (<= 1,800 MB/frame).
-        let (w60, h60) = compute_encoded_dimensions(1280, 720, 1280, 60).unwrap();
-        assert!(w60.div_ceil(16) * h60.div_ceil(16) * 60 <= H264_LEVEL_3_1_MAX_MBPS as usize);
+        // High fps respects Level 5.1's 983,040 MB/s budget.
+        let (w60, h60) = compute_encoded_dimensions(3840, 2160, 3840, 60).unwrap();
+        assert!(w60.div_ceil(16) * h60.div_ceil(16) * 60 <= H264_LEVEL_5_1_MAX_MBPS as usize);
 
-        // Extreme aspect ratios respect Level 3.1's per-axis limit (<= 169 MBs = 2704 px).
-        let (w_ultra, h_ultra) = compute_encoded_dimensions(3840, 240, 3840, 4).unwrap();
-        assert!(w_ultra <= H264_LEVEL_3_1_MAX_AXIS_PX as usize);
-        assert!(w_ultra.div_ceil(16) <= 169);
-        assert!(w_ultra.div_ceil(16) * h_ultra.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
-        let (w_tall, h_tall) = compute_encoded_dimensions(240, 3840, 3840, 4).unwrap();
-        assert!(h_tall <= H264_LEVEL_3_1_MAX_AXIS_PX as usize);
-        assert!(h_tall.div_ceil(16) <= 169);
-        assert!(w_tall.div_ceil(16) * h_tall.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
+        for (width, height, fps, level) in [
+            (1280, 720, 4, Level::Level_3_1),
+            (1280, 720, 60, Level::Level_5_1),
+            (1280, 800, 4, Level::Level_5_1),
+            (3840, 240, 4, Level::Level_5_1),
+        ] {
+            let chosen = encoder_level(width, height, fps);
+            assert_eq!(format!("{chosen:?}"), format!("{level:?}"), "{width}x{height}@{fps}");
+        }
 
         // Odd source smaller than max_width still yields even dimensions >= 16.
         let (w, h) = compute_encoded_dimensions(101, 57, 1280, 4).unwrap();
@@ -3334,13 +3341,10 @@ mod tests {
         assert_eq!(compute_encoded_dimensions(1280, 720, 12, 4).unwrap(), (16, 16));
         assert_eq!(compute_encoded_dimensions(10, 10, 1280, 4).unwrap(), (16, 16));
 
-        // Large 5K HiDPI source with large or 0 max_width is still capped to Level 3.1 (3,600 MBs).
-        let (w5k, h5k) = compute_encoded_dimensions(5120, 2880, 5120, 4).unwrap();
-        assert_eq!((w5k, h5k), (1280, 720));
-        let (wp, hp) = compute_encoded_dimensions(2880, 5120, 5000, 4).unwrap();
-        assert!(wp.div_ceil(16) * hp.div_ceil(16) <= H264_LEVEL_3_1_MAX_MACROBLOCKS as usize);
-        let (w0, h0) = compute_encoded_dimensions(1920, 1080, 0, 4).unwrap();
-        assert_eq!((w0, h0), (1280, 720));
+        // A 5K source is capped to OpenH264's largest frame, and 0 disables the width cap.
+        assert_eq!(compute_encoded_dimensions(5120, 2880, 5120, 4).unwrap(), (3840, 2160));
+        assert_eq!(compute_encoded_dimensions(2880, 5120, 5000, 4).unwrap(), (2160, 3840));
+        assert_eq!(compute_encoded_dimensions(1920, 1080, 0, 4).unwrap(), (1920, 1080));
 
         // Zero source dimensions error instead of panicking.
         assert!(compute_encoded_dimensions(0, 720, 1280, 4).is_err());
@@ -3952,7 +3956,7 @@ mod tests {
         assert!(stopped.load(Ordering::SeqCst));
         assert!(capturer.capture_and_encode().is_err());
 
-        // Verify 1280x800 @ 4fps (16:10) scales cleanly to Level 3.1 (42e01f) instead of Level 3.2.
+        // 1280x800 @ 4fps (16:10) keeps its size at a level the 42e033 offer covers.
         let widescreen_display = DisplayInfo {
             id: 2,
             name: "Widescreen-1".into(),
@@ -3986,12 +3990,15 @@ mod tests {
         let ws_frame = ws_capturer.capture_and_encode().unwrap();
         assert!(ws_frame.is_keyframe);
         let ws_sps = parse_annex_b_sps(&ws_frame.annex_b).expect("16:10 IDR must carry SPS");
-        assert!(ws_sps.is_compatible_with_42e01f(), "16:10 SPS must stay within 42e01f, got {ws_sps:?}");
+        let within_offer =
+            |sps: H264SpsInfo| sps.profile_idc == 66 && sps.constraint_flags & 0x40 != 0 && sps.level_idc <= 51;
+        assert!(within_offer(ws_sps), "16:10 SPS must stay within 42e033, got {ws_sps:?}");
+        assert_eq!((ws_frame.width, ws_frame.height), (1280, 800));
         let mut ws_decoder = Decoder::new().unwrap();
         let ws_decoded = ws_decoder.decode(&ws_frame.annex_b).unwrap().expect("16:10 IDR must decode");
         assert_eq!(ws_decoded.dimensions(), (ws_frame.width as usize, ws_frame.height as usize));
 
-        // Verify extreme aspect ratio (3840x240 @ 4fps) stays within Level 3.1 per-axis limit (<= 169 MBs).
+        // An extreme aspect ratio (3840x240 @ 4fps) stays within the offer too.
         let ultrawide_display = DisplayInfo {
             id: 3,
             name: "Ultra-1".into(),
@@ -4024,7 +4031,7 @@ mod tests {
         .unwrap();
         let uw_frame = uw_capturer.capture_and_encode().unwrap();
         let uw_sps = parse_annex_b_sps(&uw_frame.annex_b).expect("ultrawide IDR must carry SPS");
-        assert!(uw_sps.is_compatible_with_42e01f(), "ultrawide SPS must stay within 42e01f, got {uw_sps:?}");
+        assert!(within_offer(uw_sps), "ultrawide SPS must stay within 42e033, got {uw_sps:?}");
     }
 
     #[test]

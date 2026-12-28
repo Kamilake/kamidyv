@@ -34,6 +34,8 @@ const MAX_STEPS: usize = 64;
 const MAX_STEP_FAILURES: usize = 8;
 const MAX_APPROVALS: usize = 32;
 const MAX_REPORT_CHARS: usize = 500;
+/// Long enough for a reply that arrives as several ink commands.
+const REPLY_QUIET: Duration = Duration::from_secs(3);
 
 fn tools() -> Value {
     let none = json!({"type":"object","properties":{},"additionalProperties":false});
@@ -61,7 +63,8 @@ fn tools() -> Value {
         {"name":"skydive_task",
          "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
              new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
-             approvals and failures yourself. The local user can pause a task, which delays the result. Optional \
+             approvals and failures yourself. The outcome `replied` means Skydive wrote ink_text and stopped: read it to tell \
+             a result from a question or a problem. The local user can pause a task, which delays the result. Optional \
              privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
@@ -449,6 +452,18 @@ impl IdleClock {
         };
         true
     }
+
+    /// Counts only from text Skydive wrote. Going back to work disarms it.
+    fn observe_reply(&mut self, event: &SessionEvent) -> bool {
+        if let SessionEvent::Action { kind, text: None, .. } = event
+            && !matches!(kind, CommandKind::Ink | CommandKind::Wait | CommandKind::Sleep)
+        {
+            *self = Self::Unarmed;
+            return true;
+        }
+        let wrote = matches!(event, SessionEvent::Action { text: Some(_), .. });
+        (wrote || !matches!(self, Self::Unarmed)) && self.observe(event)
+    }
 }
 
 /// Sleeps until `deadline`, pushed back by however long the session is paused.
@@ -622,6 +637,7 @@ impl Active {
         let (tx, mut rx) = watch::channel(None);
         let (idle, mut idle_rx) = watch::channel(IdleClock::Unarmed);
         let idle_limit = opts.idle_finish;
+        let (reply, mut reply_rx) = watch::channel(IdleClock::Unarmed);
         let prompts = Arc::new(Elicitation::default());
         let summary = Arc::new(Mutex::new(Summary::default()));
         let policy_slot = LauncherSlot::default();
@@ -656,6 +672,7 @@ impl Active {
                 if idle_limit.is_some() {
                     idle.send_if_modified(|clock| clock.observe(&event));
                 }
+                reply.send_if_modified(|clock| clock.observe_reply(&event));
                 if let SessionEvent::Paused(paused) = event {
                     show_pause(&overlay, &covered, paused);
                 }
@@ -682,7 +699,7 @@ impl Active {
         let privacy = opts.privacy.clone();
         opts.initial_prompt = Some(args.prompt);
         let timeout = tx.clone();
-        let (mut limit_paused, mut idle_paused) = (paused.clone(), paused);
+        let (mut limit_paused, mut reply_paused, mut idle_paused) = (paused.clone(), paused.clone(), paused);
         let shutdown = Box::pin(async move {
             let limit = async {
                 match args.deadline {
@@ -700,6 +717,7 @@ impl Active {
                 biased;
                 _ = rx.changed() => {}
                 _ = limit => stop(&timeout, "timeout"),
+                _ = idle_expired(&mut reply_rx, REPLY_QUIET, &mut reply_paused) => stop(&timeout, "replied"),
                 _ = idle => stop(&timeout, "idle"),
             }
             ShutdownReason::ExplicitQuit
@@ -721,7 +739,7 @@ impl Active {
                 Some("closed") | None => "cancelled",
                 Some(outcome) => outcome,
             };
-            output.tool(&request_id, json!(*summary), !matches!(summary.outcome, "finished" | "idle"));
+            output.tool(&request_id, json!(*summary), !matches!(summary.outcome, "finished" | "replied" | "idle"));
         });
         Self { id, stop: tx, prompts, policy_slot, privacy, job }
     }
@@ -1714,6 +1732,38 @@ mod tests {
         })
         .await;
         assert_eq!(result["structuredContent"]["ink_text"], json!(["Informe Pampa 47", "second"]), "{result}");
+    }
+
+    fn write(hooks: &SessionHooks, text: Option<&str>) {
+        let (kind, text) = (CommandKind::Ink, text.map(str::to_owned));
+        (hooks.observe)(SessionEvent::Action { seq: 1, kind, non_default_click: false, text });
+        done(hooks, CommandKind::Ink);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_written_reply_ends_the_task_once_skydive_goes_quiet() {
+        let (result, elapsed) = scripted_task(&[], 60, |hooks, mut shutdown| async move {
+            (hooks.observe)(SessionEvent::Connected);
+            write(&hooks, None);
+            quiet(&mut shutdown, 10).await;
+            write(&hooks, Some("Opening Calculator"));
+            quiet(&mut shutdown, 2).await;
+            act(&hooks, CommandKind::Click);
+            done(&hooks, CommandKind::Click);
+            quiet(&mut shutdown, 10).await;
+            write(&hooks, Some("1 + 1 = 2"));
+            quiet(&mut shutdown, 2).await;
+            write(&hooks, Some("Which file next?"));
+            act(&hooks, CommandKind::Wait);
+            shutdown.await;
+            Ok(())
+        })
+        .await;
+        let data = &result["structuredContent"];
+        assert_eq!(data["outcome"], "replied", "{result}");
+        assert_eq!(result["isError"], false);
+        assert_eq!(data["ink_text"], json!(["Opening Calculator", "1 + 1 = 2", "Which file next?"]));
+        assert!(elapsed >= Duration::from_secs(27) && elapsed < Duration::from_secs(28), "{elapsed:?}");
     }
 
     #[tokio::test]

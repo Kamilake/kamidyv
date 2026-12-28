@@ -320,6 +320,9 @@ session ends the run.
   value is rejected.
 - `--fps <N>`: target capture frames per second (default `4`).
 - `--max-width <PX>`: maximum encoded screen width in pixels (default `1280`).
+  Raise it when Skydive misreads small text or misses small controls. In live
+  tests on 2026-12-28 with a 3440x1440 monitor, the default endpoint accepted
+  `2560` and closed the session right after connecting at `3440`.
   `0` removes this cap, values below `16` count as `16`, and the H.264 level
   and encoder limits apply either way. Pointer commands address pixels of the
   encoded picture, and `opendyv` moves the pointer to the desktop point under them.
@@ -1161,8 +1164,14 @@ timeout. There's no separate STOP window. Send
 `notifications/cancelled` with the tool call's request ID to interrupt a
 task. Closing stdin stops the session and exits the server after cleanup.
 
-Skydive doesn't always send `task.finish`, so a task can sit quiet until
-`timeout_secs`. Start the server with `--idle-finish <SECS>` to end it
+Text that Skydive writes with `ink` also ends the task. Once Skydive has been
+quiet for three seconds after writing, the task returns `replied`. More text
+restarts the three seconds, and any other action except `wait` and `sleep`
+cancels them. Drawings without text don't count. The text can be a result, a
+question or a problem, so read `ink_text` before you decide what to do next.
+
+Skydive doesn't always send `task.finish`, so a task that writes nothing can
+sit quiet until `timeout_secs`. Start the server with `--idle-finish <SECS>` to end it
 sooner. The idle clock starts when the first command completes. Each new
 command pauses the clock until its own result arrives. The clock ignores
 `wait` and `sleep` entirely. Status labels and safety events restart the
@@ -1175,8 +1184,8 @@ returns `error`. Check the work after an idle exit. For example, a file you
 asked Skydive to download and open could still be downloading.
 
 The tool returns JSON in `structuredContent` and as text. The `outcome` is
-`finished`, `idle`, `cancelled`, `denied`, `error` or `timeout`. Only `finished`
-and `idle` return `isError: false`. A remote close
+`finished`, `replied`, `idle`, `cancelled`, `denied`, `error` or `timeout`. Only
+`finished`, `replied` and `idle` return `isError: false`. A remote close
 before completion counts as cancellation unless a safety check or
 confirmation denied the task. Check `last_label`, `safety_outcomes`,
 `close_reason` and any `error` for details. `executed_commands` counts

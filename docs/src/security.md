@@ -523,7 +523,7 @@ OpenH264 encoding:
    without reading or resampling captured pixels. Otherwise, composite any
    video-side annotations, downscale with a bilinear/triangle filter to the
    encoded dimensions, paint opaque masks at the encoded resolution, convert
-   to I420 YUV 4:2:0, and encode with OpenH264 constrained baseline Level 3.1.
+   to I420 YUV 4:2:0, and encode with OpenH264 constrained baseline up to Level 5.1.
 
 - **Resampler margin and YUV 4:2:0 alignment.** Because masking runs after
   downscaling (`k = source / encoded`, kernel radius `r = max(k, 1)`), excluded

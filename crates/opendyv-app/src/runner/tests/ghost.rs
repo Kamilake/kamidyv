@@ -237,7 +237,7 @@ async fn ghost_lives_through_input_and_video_then_stops_on_every_exit() {
         return;
     }
     for (exit, size, video) in [
-        ("stop", None, (1204, 752)),
+        ("stop", None, (1280, 800)),
         ("quit", Some("1280x720"), (1280, 720)),
         ("cancel", Some("640x400"), (640, 400)),
         ("error", Some("640x400"), (640, 400)),

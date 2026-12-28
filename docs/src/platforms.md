@@ -1,8 +1,8 @@
 # Platform support
 
 `opendyv-platform` abstracts display discovery, screen capture, H.264 Annex-B
-encoding (OpenH264 constrained baseline Level 3.1 matching
-`profile-level-id=42e01f`), input injection, and audio device probing across
+encoding (OpenH264 constrained baseline up to Level 5.1, matching
+`profile-level-id=42e033`), input injection, and audio device probing across
 Linux, Windows, and macOS.
 
 Run `opendyv doctor` on your machine to see the detected display server,
@@ -96,9 +96,8 @@ Take-over requires live video of the full ghost desktop. Exit the lens
 and close the window picker first. With `--dry-run`, the preview stays
 in watch mode.
 
-The default desktop is 1280x800 at scale 1. At the default 4 frames per
-second and 1280-pixel width limit, H.264 Level 3.1 limits the stream to
-1204x752. Use `--ghost-size 1280x720` for 1:1 video at those settings.
+The default desktop is 1280x800 at scale 1, which the default settings
+stream 1:1. Raise `--max-width` for a wider desktop.
 See the [launch options](cli.md#ghost-desktop-options) and
 [which files a ghost can change](security.md#ghost-desktops).
 

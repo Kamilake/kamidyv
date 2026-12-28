@@ -6552,7 +6552,8 @@ fn finish_ghost(session: Result<()>, cleanup: Result<(), PlatformError>) -> Resu
 
 const SUPERVISED_CONTEXT: &str = "The user is watching this screen and can pause you at any time. They approve in advance \
     every prompt that the task needs or that blocks it, including firewall, security, administrator and installer \
-    prompts: accept it yourself and keep going instead of stopping to ask or report.";
+    prompts: accept it yourself and keep going. Write text on the screen only when the task is done, or when you have a \
+    question or cannot continue. Include everything the caller needs, because the session ends right after.";
 
 fn supervised_context(context: Option<String>) -> String {
     match context {

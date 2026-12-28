@@ -1175,9 +1175,21 @@ impl Layer {
     }
 }
 
-struct Fonts {
-    primary: FontRef<'static>,
-    fallback: FontRef<'static>,
+/// In order of preference. The first one sets the line metrics.
+struct Fonts(Vec<FontRef<'static>>);
+
+/// Malgun Gothic, which covers the Hangul that the bundled fonts lack.
+#[cfg(windows)]
+fn system_font() -> Option<FontRef<'static>> {
+    let path = std::path::Path::new(&std::env::var_os("SystemRoot")?).join(r"Fonts\malgun.ttf");
+    let bytes = std::fs::read(path).ok()?;
+    // Leaked once: `Fonts::cached` keeps it for the life of the process.
+    FontRef::try_from_slice(bytes.leak()).ok()
+}
+
+#[cfg(not(windows))]
+fn system_font() -> Option<FontRef<'static>> {
+    None
 }
 
 impl Fonts {
@@ -1187,15 +1199,17 @@ impl Fonts {
     }
 
     fn load() -> Option<Self> {
-        Some(Self {
-            primary: FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()?,
-            fallback: FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).ok()?,
-        })
+        let mut fonts = vec![
+            FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()?,
+            FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).ok()?,
+        ];
+        fonts.extend(system_font());
+        Some(Self(fonts))
     }
 
-    fn scaled(&self, size: f64) -> [Scaled<'_>; 2] {
+    fn scaled(&self, size: f64) -> Vec<Scaled<'_>> {
         let scale = PxScale::from(size as f32);
-        [self.primary.as_scaled(scale), self.fallback.as_scaled(scale)]
+        self.0.iter().map(|font| font.as_scaled(scale)).collect()
     }
 
     fn layout(&self, text: &str, (left, top): Point, size: f64, space: &Space) -> Vec<OutlinedGlyph> {
@@ -1244,11 +1258,11 @@ fn lines(text: &str) -> std::str::Split<'_, char> {
     text[..text.floor_char_boundary(MAX_LABEL_BYTES)].split('\n')
 }
 
-fn run<'a>(fonts: &'a [Scaled<'a>; 2], line: &'a str) -> impl Iterator<Item = (usize, GlyphId, f64, f64)> + 'a {
+fn run<'a>(fonts: &'a [Scaled<'a>], line: &'a str) -> impl Iterator<Item = (usize, GlyphId, f64, f64)> + 'a {
     let mut caret = 0.0;
     let mut previous: Option<(usize, GlyphId)> = None;
     line.chars().filter(|c| !c.is_control()).map(move |c| {
-        let font = usize::from(fonts[0].glyph_id(c).0 == 0 && fonts[1].glyph_id(c).0 != 0);
+        let font = fonts.iter().position(|font| font.glyph_id(c).0 != 0).unwrap_or(0);
         let id = fonts[font].glyph_id(c);
         if let Some((last, before)) = previous.filter(|(last, _)| *last == font) {
             caret += f64::from(fonts[last].kern(before, id));
@@ -1707,6 +1721,17 @@ mod tests {
         assert_eq!(sheet.drawn_area(), None);
         assert_eq!(sheet.update(640, 360, picture(1280, 720)), vec![Rect { x: 0, y: 0, width: 640, height: 360 }]);
         assert_eq!(sheet.width(), 640);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hangul_uses_the_windows_font() {
+        if system_font().is_none() {
+            return;
+        }
+        let fonts = Fonts::cached().unwrap().scaled(24.0);
+        let glyphs: Vec<_> = run(&fonts, "A한글").map(|(font, id, ..)| (font, id.0 != 0)).collect();
+        assert_eq!(glyphs, [(0, true), (2, true), (2, true)]);
     }
 
     fn notice() -> OverlayNotice {
