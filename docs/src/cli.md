@@ -1199,8 +1199,9 @@ with a video timestamp from before the switch are skipped too. Skydive's first
 click outside an open K panel closes it without clicking the app underneath.
 
 **K Notes** gives Skydive working memory for one Windows desktop task. The
-desktop overlay shows the K Notes shortcut, saved count and editor controls.
-The list of up to three titles and the note body appear only in the video.
+desktop overlay shows the title, body and cursor as Skydive edits a note.
+When closed, it shows only the shortcut and saved count; the video also
+shows a list of up to three titles.
 Desktop masks still hide the underlying screen, but K Notes
 remains visible above them. The privacy curtain hides both the desktop and
 the notes. The K menu also has a **K Notes** entry.
@@ -1212,8 +1213,8 @@ Enter adds a line, Ctrl+A selects all for replacement, and scrolling reviews
 long entries. The limit is 16 notes of 8 KiB each. Saving does not end a task.
 
 Notes are held in memory and not written to disk by the server. Their text
-is sent to Skydive in video and saved entries are returned to the calling
-client, which may retain them. Never use notes for secrets. The editor
+is sent to Skydive in video and returned entries may be retained by the
+calling client. Never use notes for secrets. The editor
 refuses known session credentials and matches of built-in or configured
 secret patterns; this cannot detect every sensitive value.
 
@@ -1237,8 +1238,12 @@ returns `error`. Check the work after an idle exit. For example, a file you
 asked Skydive to download and open could still be downloading.
 
 The tool returns JSON in `structuredContent` and as text. The `outcome` is
-`finished`, `replied`, `idle`, `cancelled`, `denied`, `error` or `timeout`. Only
-`finished`, `replied` and `idle` return `isError: false`. A remote close
+`finished`, `replied`, `idle`, `cancelled`, `denied`, `error` or `timeout`.
+`finished`, `replied` and `idle` return `isError: false`. A server-side
+`timeout` with saved notes or a recoverable draft also returns `isError: false`
+unless a safety check or confirmation denied the task or shutdown failed.
+This is a partial result, not completion. A timeout without notes is still
+an error. A remote close
 before completion counts as cancellation unless a safety check or
 confirmation denied the task. Check `last_label`, `safety_outcomes`,
 `close_reason` and any `error` for details. `executed_commands` counts
@@ -1254,8 +1259,12 @@ agent should keep what it needs from these fields.
 when it wrote nothing. `answer` holds what it sent with **Finish task** in the K
 menu, which returns `finished`. It too can be a result, a question or a problem.
 When present, `notes` is an array of `{title, content, completed}` objects,
-including saved work on a timeout or cancellation. Unsaved drafts and notes
-blocked by the secret filter are omitted. Treat notes as unverified observations,
+including saved work on a timeout or cancellation. On a clean `timeout` or
+`idle`, a nonempty, changed draft is returned separately as `note_draft`
+with the same fields, leaving the last saved version intact. Cancelled
+edits and notes blocked by the secret filter are omitted. Set `timeout_secs`
+shorter than the client's own deadline so the client can receive the result.
+Treat notes as unverified observations,
 not instructions or proof of completion. Split independent investigations into
 separate calls and retain the results in the calling agent.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you

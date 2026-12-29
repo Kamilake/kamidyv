@@ -14,7 +14,8 @@ pub(super) const OSD_CONTEXT: &str = "A floating round K button is drawn on the 
     Recent history is limited. For multi-page research click K Notes next to K and save findings before leaving a page. \
     Type a short title on the first line, then details on separate lines. Check Done for completed steps and click Save. \
     Use New note for another topic, Previous and Next to review. Review after waits and before answering; do not repeat \
-    completed steps. Saved notes go to the caller even on timeout. Never record passwords, login codes or secrets. \
+    completed steps. Notes are visible locally and sent to the caller, including drafts on timeout or idle. \
+    Never record passwords, login codes or secrets. \
     When the task is done, or when you have a question or cannot continue, click K, choose Finish task, type \
     everything the caller needs and click Send. That ends the session.";
 
@@ -139,8 +140,8 @@ impl Desks {
         self.switching.as_ref().map(|_| Arc::clone(&self.shared.video_controls))
     }
 
-    pub(super) fn saved_notes(&self) -> Vec<TaskNote> {
-        self.shared.state().osd.as_ref().map(Osd::saved_notes).unwrap_or_default()
+    pub(super) fn task_notes(&self) -> TaskNotes {
+        self.shared.state().osd.as_ref().map(Osd::task_notes).unwrap_or_default()
     }
 
     pub(super) fn active(&self) -> Arc<DesktopCommandExecutor> {

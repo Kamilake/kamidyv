@@ -50,15 +50,18 @@ impl Notebook {
         patterns.contains_secret(text) || self.redactor.written(text, MAX_BYTES) != text
     }
 
-    pub(super) fn saved(&self) -> Vec<TaskNote> {
-        self.entries
-            .iter()
-            .filter(|note| !self.sensitive(&note.text))
-            .map(|note| {
-                let (title, content) = note.text.split_once('\n').unwrap_or((&note.text, ""));
-                TaskNote { title: title.trim().into(), content: content.into(), completed: note.completed }
-            })
-            .collect()
+    pub(super) fn snapshot(&self) -> TaskNotes {
+        let export = |note: &Note| {
+            if note.text.trim().is_empty() || self.sensitive(&note.text) {
+                return None;
+            }
+            let (title, content) = note.text.split_once('\n').unwrap_or((&note.text, ""));
+            Some(TaskNote { title: title.trim().into(), content: content.into(), completed: note.completed })
+        };
+        TaskNotes {
+            notes: self.entries.iter().filter_map(export).collect(),
+            note_draft: if self.dirty() { export(&self.draft) } else { None },
+        }
     }
 
     pub(super) fn count(&self) -> usize {
@@ -204,7 +207,7 @@ impl Notebook {
         Route::Handled
     }
 
-    pub(super) fn draw_chrome(&self, area: Area, art: &mut Vec<OverlayDrawable>) {
+    pub(super) fn draw(&self, area: Area, art: &mut Vec<OverlayDrawable>) {
         fill(art, area, "#0f172a");
         let total = self.entries.len().max(self.index + 1);
         let hint = if self.dirty() { "Save or Cancel" } else { "First line = title" };
@@ -216,10 +219,6 @@ impl Notebook {
             fill(art, button, if index == 5 { "#0f766e" } else { "#334155" });
             text(art, button.x + 10.0, button.y + 13.0, (*label).into());
         }
-    }
-
-    pub(super) fn draw(&self, area: Area, art: &mut Vec<OverlayDrawable>) {
-        self.draw_chrome(area, art);
         let (body, start, lines, rows) = self.layout(area);
         fill(art, body, if self.selected { "#1d4ed8" } else { "#000000" });
         if self.sensitive(&self.draft.text) {

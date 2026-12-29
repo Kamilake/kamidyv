@@ -22,7 +22,7 @@ use crate::preferences::{LauncherSlot, PrivacyDiagnostics, PrivacyOptions, resol
 use crate::privacy_args::{AppField, LensChoice, parse_app, parse_hotkey, parse_rect, parse_region, parse_title};
 use crate::runner::{
     ConfirmHandler, ConfirmResponse, ConfirmSource, RunOptions, SessionEvent, SessionHooks, SessionPrivacy,
-    ShutdownReason, TaskNote, command_kind_label, run_with_hooks,
+    ShutdownReason, TaskNotes, command_kind_label, run_with_hooks,
 };
 use crate::update::{self, Installed, check};
 use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
@@ -79,8 +79,9 @@ fn tools() -> Value {
         {"name":"skydive_task",
          "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
              new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
-             approvals and failures yourself. Split independent research into separate calls. Optional `notes` are saved \
-             working notes, not verified results, and may survive a timeout. `answer` is what Skydive sent when it ended the task, and the outcome \
+             approvals and failures yourself. Split independent research into separate calls. On `timeout` or `idle`, \
+             check `notes` and any unsaved `note_draft` for partial working notes, not verified results. \
+             `answer` is what Skydive sent when it ended the task, and the outcome \
              `replied` means it wrote ink_text and stopped instead: read either to tell a result from a question or a \
              problem. On Windows, Skydive can switch between all displays. The local user can pause a task, which delays the result. Optional \
              privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
@@ -412,8 +413,8 @@ struct Summary {
     ink_text: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     answer: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    notes: Vec<TaskNote>,
+    #[serde(flatten)]
+    task_notes: TaskNotes,
     executed_commands: usize,
     failed_commands: usize,
     safety_outcomes: Vec<SafetyOutcome>,
@@ -746,10 +747,11 @@ impl Active {
             let result = run.await;
             drop(keys);
             let mut summary = summary.lock().unwrap();
-            summary.notes = std::mem::take(&mut *notes.lock().unwrap());
+            summary.task_notes = std::mem::take(&mut *notes.lock().unwrap());
             if let Err(err) = result {
                 summary.error = Some(err.to_string());
             }
+            let clean = summary.error.is_none() && summary.outcome != "denied";
             summary.outcome = match *finished.borrow() {
                 Some(outcome @ ("timeout" | "cancelled")) => outcome,
                 _ if summary.error.is_some() => "error",
@@ -757,7 +759,14 @@ impl Active {
                 Some("closed") | None => "cancelled",
                 Some(outcome) => outcome,
             };
-            output.tool(&request_id, json!(*summary), !matches!(summary.outcome, "finished" | "replied" | "idle"));
+            if !clean || !matches!(summary.outcome, "timeout" | "idle") {
+                summary.task_notes.note_draft = None;
+            }
+            let partial = clean
+                && summary.outcome == "timeout"
+                && (!summary.task_notes.notes.is_empty() || summary.task_notes.note_draft.is_some());
+            let error = !partial && !matches!(summary.outcome, "finished" | "replied" | "idle");
+            output.tool(&request_id, json!(*summary), error);
         });
         Self { id, stop: tx, prompts, policy_slot, privacy, job }
     }
@@ -1778,7 +1787,7 @@ mod tests {
         let active =
             Active::start(json!(1), options(&[]), args, None, false, output, |opts, _, shutdown, _| async move {
                 shutdown.await;
-                opts.task_notes.unwrap().lock().unwrap().push(TaskNote {
+                opts.task_notes.unwrap().lock().unwrap().notes.push(crate::runner::TaskNote {
                     title: "North".into(),
                     content: "1007\n2535".into(),
                     completed: true,
@@ -1788,9 +1797,45 @@ mod tests {
         active.job.await;
         let response = responses.recv().await.unwrap();
         let data = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(
+            serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
+            *data
+        );
         assert_eq!(data["outcome"], "timeout");
         assert_eq!(data["notes"], json!([{"title":"North", "content":"1007\n2535", "completed":true}]));
         assert!(data.get("answer").is_none() && data.get("ink_text").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_timeout_and_idle_recover_a_draft() {
+        for outcome in ["timeout", "idle", "cancelled", "finished", "denied"] {
+            let (messages, mut responses) = mpsc::channel(4);
+            let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
+            let args = TaskArgs { prompt: "inspect".into(), deadline: None, mcp_edits: vec![] };
+            let active =
+                Active::start(json!(1), options(&[]), args, None, false, output, |opts, _, shutdown, _| async move {
+                    shutdown.await;
+                    opts.task_notes.unwrap().lock().unwrap().note_draft = Some(crate::runner::TaskNote {
+                        title: "Working".into(),
+                        content: "partial".into(),
+                        completed: false,
+                    });
+                    Ok(())
+                });
+            stop(&active.stop, outcome);
+            active.job.await;
+            let response = responses.recv().await.unwrap();
+            let data = &response["result"]["structuredContent"];
+            assert_eq!(data["outcome"], outcome);
+            assert_eq!(response["result"]["isError"], matches!(outcome, "cancelled" | "denied"));
+            assert!(data.get("notes").is_none());
+            if matches!(outcome, "timeout" | "idle") {
+                assert_eq!(data["note_draft"]["content"], "partial");
+            } else {
+                assert!(data.get("note_draft").is_none());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

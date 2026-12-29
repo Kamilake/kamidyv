@@ -2,7 +2,7 @@
 
 mod notes;
 
-use super::{PrivacyPolicyHandle, TaskNote, TokenRedactor};
+use super::{PrivacyPolicyHandle, TaskNote, TaskNotes, TokenRedactor};
 use opendyv_platform::overlay::{OverlayDrawable, OverlayStyle};
 use opendyv_platform::{DisplayInfo, PictureSize};
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
@@ -342,8 +342,8 @@ impl Osd {
         self.notes.policy = Some(policy);
     }
 
-    pub(super) fn saved_notes(&self) -> Vec<TaskNote> {
-        self.notes.saved()
+    pub(super) fn task_notes(&self) -> TaskNotes {
+        self.notes.snapshot()
     }
 
     pub(super) fn draw_notes(&self) -> Vec<OverlayDrawable> {
@@ -368,7 +368,7 @@ impl Osd {
             };
             text(&mut art, tab.x + 10.0, tab.y + 13.0, label);
         } else if self.page == Page::Notes {
-            self.notes.draw_chrome(self.menu(picture), &mut art);
+            self.notes.draw(self.menu(picture), &mut art);
         } else if matches!(self.page, Page::Main | Page::Answer) {
             self.draw_menu(picture, &mut art);
         }
@@ -478,26 +478,33 @@ mod tests {
         assert_eq!(osd.route(&enter), Route::Handled);
         assert_eq!(osd.route(&write("1007 received\n2535 shipped")), Route::Handled);
         assert_eq!(click(&mut osd, button(2)), Route::Refused("save_or_cancel_note"));
-        assert!(osd.saved_notes().is_empty());
+        let snapshot = osd.task_notes();
+        assert!(snapshot.notes.is_empty());
+        assert_eq!(snapshot.note_draft.unwrap().content, "1007 received\n2535 shipped");
         assert_eq!(click(&mut osd, button(3)), Route::Handled);
         assert_eq!(click(&mut osd, button(5)), Route::Handled);
         assert_eq!(osd.page, Page::Closed);
         osd.show(2, PictureSize { width: 1920, height: 1080 });
         let tab = middle(osd.notes_tab(PICTURE).unwrap());
         click(&mut osd, tab);
-        let private =
+        let body =
             |item: &OverlayDrawable| matches!(item, OverlayDrawable::Label { text, .. } if text.contains("1007"));
-        assert!(osd.draw_notes().iter().any(private));
-        assert!(!osd.draw().iter().any(private));
+        assert!(osd.draw_notes().iter().any(body));
+        assert!(osd.draw().iter().any(body));
         click(&mut osd, button(2));
         osd.route(&write("South\n5214"));
         click(&mut osd, button(5));
         let list = osd.notes_tab(PICTURE).unwrap();
         click(&mut osd, (list.x + 20.0, list.y + ROW + 5.0));
-        assert!(osd.draw_notes().iter().any(private));
+        assert!(osd.draw_notes().iter().any(body));
         osd.route(&write("discard this"));
+        let snapshot = osd.task_notes();
+        assert!(snapshot.note_draft.unwrap().content.ends_with("discard this"));
+        assert_eq!(snapshot.notes[0].content, "1007 received\n2535 shipped");
         click(&mut osd, button(4));
-        let saved = osd.saved_notes();
+        let snapshot = osd.task_notes();
+        assert!(snapshot.note_draft.is_none());
+        let saved = snapshot.notes;
         assert_eq!(saved.len(), 2);
         assert!(saved[0].completed && !saved[1].completed);
         assert_eq!(saved[0].title, "North");
@@ -525,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_shows_note_controls_but_never_note_text() {
+    fn desktop_shows_live_note_text_only_while_editing() {
         let mut osd = osd();
         let labels = |osd: &Osd| {
             osd.draw()
@@ -544,11 +551,11 @@ mod tests {
         assert_eq!(osd.route(&note), Route::Handled);
         let open = labels(&osd);
         assert!(open.contains("K Notes") && open.contains("Save"));
-        assert!(!open.contains("Private") && !open.contains("Inventory"));
+        assert!(open.contains("Private") && open.contains("Inventory|"));
         let save = middle(notes::control(osd.menu(PICTURE), 5));
         click(&mut osd, save);
         let closed = labels(&osd);
-        assert!(closed.contains("1 saved") && !closed.contains("Private"));
+        assert!(closed.contains("1 saved") && !closed.contains("Private") && !closed.contains("Inventory"));
         assert!(
             osd.draw_notes()
                 .iter()

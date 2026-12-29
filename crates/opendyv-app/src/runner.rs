@@ -92,6 +92,14 @@ pub(crate) struct TaskNote {
     pub completed: bool,
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct TaskNotes {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<TaskNote>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_draft: Option<TaskNote>,
+}
+
 #[derive(Clone)]
 pub struct RunOptions {
     pub record_procedure: bool,
@@ -127,7 +135,7 @@ pub struct RunOptions {
     pub pause: Option<watch::Receiver<bool>>,
     /// Only `opendyv mcp` sets it: draw the K menu, which switches displays and sends the answer.
     pub osd: bool,
-    pub task_notes: Option<Arc<Mutex<Vec<TaskNote>>>>,
+    pub task_notes: Option<Arc<Mutex<TaskNotes>>>,
 }
 
 impl RunOptions {
@@ -7041,7 +7049,7 @@ async fn run_on_desktop(
     )
     .await;
     if let Some(notes) = opts.task_notes {
-        *notes.lock().unwrap() = executor.saved_notes();
+        *notes.lock().unwrap() = executor.task_notes();
     }
     ensure!(!input_failed, "Ghost input failed. The session stopped.");
     if let Some(summary) = summary {
