@@ -41,6 +41,22 @@ fn tools() -> Value {
     let none = json!({"type":"object","properties":{},"additionalProperties":false});
     let string_list = json!({"type":"array","items":{"type":"string"},"maxItems":MAX_MCP_PRIVACY_ITEMS});
     let enable_only = json!({"type":"boolean","const":true});
+    let mut privacy_properties = json!({
+        "deny_apps":string_list,
+        "deny_titles":string_list,
+        "mask_regions":string_list,
+        "spotlight":{"type":"string"},
+        "deny_hotkeys":string_list,
+        "confirm_on_app_switch":enable_only,
+        "confirm_on_password_field":enable_only,
+        "confirm_on_terminal_type":enable_only,
+        "mask_unknown_windows":enable_only,
+        "mask_self":enable_only,
+        "curtain":enable_only
+    });
+    if cfg!(target_os = "linux") {
+        privacy_properties["redact_secret_patterns"] = enable_only;
+    }
     json!({"tools":[
         {"name":"opendyv_doctor","description":"Check local platform and sign-in readiness.",
          "inputSchema":none},
@@ -71,20 +87,7 @@ fn tools() -> Value {
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
                  "description":format!("The encoded Skydive event must fit in {MAX_EVENT_BYTES} bytes.")},
              "timeout_secs":{"type":"number","exclusiveMinimum":0},
-             "privacy":{"type":"object","properties":{
-                 "deny_apps":string_list,
-                 "deny_titles":string_list,
-                 "mask_regions":string_list,
-                 "spotlight":{"type":"string"},
-                 "deny_hotkeys":string_list,
-                 "confirm_on_app_switch":enable_only,
-                 "confirm_on_password_field":enable_only,
-                 "confirm_on_terminal_type":enable_only,
-                 "mask_unknown_windows":enable_only,
-                 "mask_self":enable_only,
-                 "redact_secret_patterns":enable_only,
-                 "curtain":enable_only
-             },"additionalProperties":false}
+             "privacy":{"type":"object","properties":privacy_properties,"additionalProperties":false}
          },"required":["prompt"],"additionalProperties":false}}
     ]})
 }
@@ -1397,6 +1400,15 @@ mod tests {
             let (server, ()) = tokio::join!(run, client);
             server.unwrap();
         }
+    }
+
+    #[test]
+    fn skydive_task_advertises_secret_redaction_only_on_linux() {
+        let list = tools();
+        let task = list["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "skydive_task").unwrap();
+        let properties = &task["inputSchema"]["properties"]["privacy"]["properties"];
+        assert_eq!(properties["mask_self"]["const"], true);
+        assert_eq!(properties.get("redact_secret_patterns").is_some(), cfg!(target_os = "linux"));
     }
 
     #[tokio::test]
