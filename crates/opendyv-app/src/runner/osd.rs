@@ -64,6 +64,7 @@ pub(super) struct Osd {
     pointer: Option<Point>,
     /// The real pointer is still on the display shown before the switch.
     pointer_left_behind: bool,
+    dismissed_editor: bool,
     pressed: Option<Point>,
     dragged: bool,
     /// The display and app that have the keyboard focus.
@@ -90,6 +91,7 @@ impl Osd {
             notes: notes::Notebook::default(),
             pointer: None,
             pointer_left_behind: false,
+            dismissed_editor: false,
             pressed: None,
             dragged: false,
             focus: None,
@@ -117,11 +119,13 @@ impl Osd {
         self.picture = Some((f64::from(picture.width), f64::from(picture.height)));
     }
 
-    pub(super) fn show(&mut self, view: usize) {
+    pub(super) fn show(&mut self, view: usize, picture: PictureSize) {
         self.view = view;
+        self.set_picture(picture);
         self.page = Page::Closed;
         self.pointer = None;
         self.pointer_left_behind = true;
+        self.dismissed_editor = false;
         self.pressed = None;
         self.dragged = false;
     }
@@ -178,9 +182,12 @@ impl Osd {
             self.page = Page::Notes;
         } else if let Some((_, view, _)) = self.hint(picture).filter(|(area, ..)| area.contains(at)) {
             return Route::Switch(view);
-        } else if self.page == Page::Closed || !self.menu(picture).contains(at) {
-            self.page = Page::Closed;
+        } else if self.page == Page::Closed {
+            self.dismissed_editor = false;
             return Route::Desktop;
+        } else if !self.menu(picture).contains(at) {
+            self.dismissed_editor = matches!(self.page, Page::Answer | Page::Notes);
+            self.page = Page::Closed;
         } else if self.page == Page::Main {
             let displays = self.labels.len();
             match (0..=displays + 1).find(|&row| self.row(picture, row).contains(at)) {
@@ -306,6 +313,11 @@ impl Osd {
                 Route::Handled
             }
             CommandKind::Hotkey if self.page == Page::Answer => Route::Refused("unsupported_key"),
+            CommandKind::Text | CommandKind::Press | CommandKind::Hotkey | CommandKind::Hold
+                if self.dismissed_editor || self.page == Page::Main =>
+            {
+                Route::Refused("click_target_first")
+            }
             _ => Route::Desktop,
         }
     }
@@ -348,7 +360,16 @@ impl Osd {
     pub(super) fn draw(&self) -> Vec<OverlayDrawable> {
         let Some(picture) = self.picture else { return Vec::new() };
         let mut art = Vec::new();
-        if matches!(self.page, Page::Main | Page::Answer) {
+        if let Some(tab) = self.notes_tab(picture) {
+            fill(&mut art, tab, "#0f766e");
+            let label = match self.notes.count() {
+                0 => "K Notes".into(),
+                count => format!("K Notes   {count} saved"),
+            };
+            text(&mut art, tab.x + 10.0, tab.y + 13.0, label);
+        } else if self.page == Page::Notes {
+            self.notes.draw_chrome(self.menu(picture), &mut art);
+        } else if matches!(self.page, Page::Main | Page::Answer) {
             self.draw_menu(picture, &mut art);
         }
         if let Some((area, _, label)) = self.hint(picture) {
@@ -461,7 +482,7 @@ mod tests {
         assert_eq!(click(&mut osd, button(3)), Route::Handled);
         assert_eq!(click(&mut osd, button(5)), Route::Handled);
         assert_eq!(osd.page, Page::Closed);
-        osd.show(2);
+        osd.show(2, PictureSize { width: 1920, height: 1080 });
         let tab = middle(osd.notes_tab(PICTURE).unwrap());
         click(&mut osd, tab);
         let private =
@@ -504,6 +525,69 @@ mod tests {
     }
 
     #[test]
+    fn desktop_shows_note_controls_but_never_note_text() {
+        let mut osd = osd();
+        let labels = |osd: &Osd| {
+            osd.draw()
+                .into_iter()
+                .filter_map(|item| match item {
+                    OverlayDrawable::Label { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(labels(&osd).contains("K Notes"));
+        let tab = middle(osd.notes_tab(PICTURE).unwrap());
+        click(&mut osd, tab);
+        let note = CommandBody { text: Some("Private\nInventory".into()), ..CommandBody::empty(CommandKind::Text) };
+        assert_eq!(osd.route(&note), Route::Handled);
+        let open = labels(&osd);
+        assert!(open.contains("K Notes") && open.contains("Save"));
+        assert!(!open.contains("Private") && !open.contains("Inventory"));
+        let save = middle(notes::control(osd.menu(PICTURE), 5));
+        click(&mut osd, save);
+        let closed = labels(&osd);
+        assert!(closed.contains("1 saved") && !closed.contains("Private"));
+        assert!(
+            osd.draw_notes()
+                .iter()
+                .any(|item| matches!(item, OverlayDrawable::Label { text, .. } if text.contains("Private")))
+        );
+    }
+
+    #[test]
+    fn dismissing_a_panel_does_not_click_the_app_behind_it() {
+        for page in [Page::Main, Page::Answer, Page::Notes] {
+            let mut osd = osd();
+            osd.page = page;
+            let outside = (500.0, 500.0);
+            assert_eq!(click(&mut osd, outside), Route::Handled, "{page:?}");
+            assert_eq!(osd.page, Page::Closed);
+            let typing = CommandBody::empty(CommandKind::Text);
+            if page != Page::Main {
+                assert_eq!(osd.route(&typing), Route::Refused("click_target_first"));
+            }
+            assert_eq!(click(&mut osd, outside), Route::Desktop);
+            assert_eq!(osd.route(&typing), Route::Desktop);
+        }
+    }
+
+    #[test]
+    fn first_portrait_frame_has_the_new_displays_controls() {
+        let mut osd = osd();
+        osd.set_picture(PictureSize { width: 3136, height: 1312 });
+        osd.show(0, PictureSize { width: 1080, height: 1920 });
+        let portrait = (1080.0, 1920.0);
+        let tab = osd.notes_tab(portrait).unwrap();
+        assert!(osd.draw_notes().iter().any(|item| matches!(item,
+            OverlayDrawable::Label { at, text, .. } if text == "K Notes" && tab.contains((at.x, at.y))
+        )));
+        assert_eq!(click(&mut osd, middle(tab)), Route::Handled);
+        assert_eq!(osd.page, Page::Notes);
+    }
+
+    #[test]
     fn the_menu_switches_displays() {
         let mut osd = osd();
         assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Desktop);
@@ -511,7 +595,7 @@ mod tests {
         assert_eq!(click(&mut osd, button), Route::Handled);
         let row = middle(osd.row(PICTURE, 2));
         assert_eq!(click(&mut osd, row), Route::Switch(2));
-        osd.show(2);
+        osd.show(2, PictureSize { width: 1920, height: 1080 });
         assert_eq!(osd.route(&CommandBody::empty(CommandKind::Click)), Route::Refused("view_changed"));
         assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Desktop);
     }
@@ -525,7 +609,7 @@ mod tests {
         let (area, _, text) = osd.hint(PICTURE).unwrap();
         assert_eq!(text, "Focus: firefox.exe on Display 3");
         assert_eq!(click(&mut osd, middle(area)), Route::Switch(2));
-        osd.show(2);
+        osd.show(2, PictureSize { width: 1920, height: 1080 });
         assert!(osd.hint(PICTURE).is_none());
     }
 

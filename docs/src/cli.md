@@ -1194,11 +1194,14 @@ the keyboard focus is on a display Skydive isn't viewing, a label beside the
 button names its executable and display, and clicking it goes there. The label
 says only "a window" while privacy rules track windows. The button is off with
 `--no-video` or an App Lens. Commands sent before a switch are cancelled, and
-input waits until a picture of the new display has been sent.
+input waits until a picture of the new display has been sent. Late commands
+with a video timestamp from before the switch are skipped too. Skydive's first
+click outside an open K panel closes it without clicking the app underneath.
 
 **K Notes** gives Skydive working memory for one Windows desktop task. The
-shortcut next to K, the list of up to three titles and the editor appear only
-in the video. Desktop masks still hide the underlying screen, but K Notes
+desktop overlay shows the K Notes shortcut, saved count and editor controls.
+The list of up to three titles and the note body appear only in the video.
+Desktop masks still hide the underlying screen, but K Notes
 remains visible above them. The privacy curtain hides both the desktop and
 the notes. The K menu also has a **K Notes** entry.
 Skydive can record a finding before leaving a page, mark it **Done**, then

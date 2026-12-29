@@ -4044,6 +4044,12 @@ fn bypasses_batch_suppression(kind: &CommandKind) -> bool {
     matches!(kind, CommandKind::Stop | CommandKind::Hangup | CommandKind::CancelConfirmation | CommandKind::Release)
 }
 
+fn predates_view_change(batch: &ReadyBatch, capture_ntp_ms: Option<u64>, changed: Instant) -> bool {
+    let Some(since_change) = batch.received_at.checked_duration_since(changed) else { return true };
+    let Some(capture) = capture_ntp_ms.filter(|&ms| ms >= NTP_UNIX_EPOCH_OFFSET_MS) else { return false };
+    batch.received_ntp_ms.saturating_sub(capture) > since_change.as_millis() as u64
+}
+
 enum SessionExit {
     Local,
     Closed,
@@ -5905,8 +5911,7 @@ where
                     if busy.exit.is_some() {
                         break;
                     }
-                    batch_failed |= busy.resumed_at.is_some_and(|resumed| resumed > received_at)
-                        || executor.view_changed_at().is_some_and(|changed| changed > received_at);
+                    batch_failed |= busy.resumed_at.is_some_and(|resumed| resumed > received_at);
                     if idx > 0 {
                         pump_ready_media(busy.session, &mut video, busy.audio).await;
                     }
@@ -5934,6 +5939,10 @@ where
                         continue;
                     };
 
+                    let old_view = executor
+                        .view_changed_at()
+                        .is_some_and(|changed| predates_view_change(&batch, capture_ntp_ms, changed));
+                    batch_failed |= old_view;
                     let command_seq = busy.stream.next_command_seq();
                     if !cancelled_confirm
                         && !bypasses_batch_suppression(&cmd.kind)
@@ -5941,6 +5950,8 @@ where
                     {
                         let reason = if task_finish_seq.is_some() || answer.is_some() {
                             "skipped after task finish"
+                        } else if old_view {
+                            "skipped after display switch"
                         } else if batch_failed {
                             "skipped after earlier command failure"
                         } else {
@@ -7477,6 +7488,7 @@ pub(crate) mod tests {
     struct FakeRunner {
         executed: Mutex<Vec<CommandKind>>,
         executed_ids: Mutex<Vec<String>>,
+        changed_at: Option<Instant>,
         fail_first_release: bool,
         release_calls: AtomicUsize,
         cancel_owned_calls: AtomicUsize,
@@ -7486,6 +7498,10 @@ pub(crate) mod tests {
     }
 
     impl CommandRunner for FakeRunner {
+        fn view_changed_at(&self) -> Option<Instant> {
+            self.changed_at
+        }
+
         async fn execute_cancellable(
             &self,
             command_id: &str,
@@ -8522,6 +8538,56 @@ pub(crate) mod tests {
 
         assert_eq!(*runner.executed.lock().unwrap(), vec![CommandKind::Sleep, CommandKind::Click]);
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn late_click_from_previous_display_does_not_reach_new_display() {
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        let (_frame_tx, mut frame_rx) = mpsc::channel(1);
+        let (_stdin_tx, mut stdin_rx) = mpsc::channel(1);
+        let (mut session, _closed_tx) = FakeSession::new(ev_rx);
+        let runner = FakeRunner { changed_at: Some(Instant::now() - Duration::from_secs(1)), ..Default::default() };
+        let now = now_ntp_ms();
+        let click = || CommandBody::empty(CommandKind::Click);
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(1),
+                updates: vec![
+                    CommandUpdate {
+                        input_video_capture_ntp_ms: Some(now - 2000),
+                        ..stream_update(CommandUpdateOp::Begin, "old")
+                    },
+                    ready_update("old", click()),
+                    ready_update("follow-up", CommandBody::empty(CommandKind::Text)),
+                    ready_update("release", CommandBody::empty(CommandKind::Release)),
+                ],
+            })
+            .await
+            .unwrap();
+        ev_tx
+            .send(ServerEvent::ComputerCommands {
+                batch_seq: Some(2),
+                updates: vec![
+                    ready_update_with_ntp("fresh", click(), Some(now)),
+                    ready_update_with_ntp("unknown", click(), Some(0)),
+                ],
+            })
+            .await
+            .unwrap();
+        close_after_results(ev_tx, session.results_watcher(), 2);
+        run_event_loop(
+            &mut session,
+            &runner,
+            &OverlayState::new(),
+            &mut frame_rx,
+            &mut stdin_rx,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*runner.executed_ids.lock().unwrap(), ["release", "fresh", "unknown"]);
+        let results = session.sent_results.lock().unwrap();
+        assert_eq!(results[0].1[0].error.as_deref(), Some("skipped after display switch"));
     }
 
     #[tokio::test]

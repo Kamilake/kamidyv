@@ -204,7 +204,7 @@ impl Notebook {
         Route::Handled
     }
 
-    pub(super) fn draw(&self, area: Area, art: &mut Vec<OverlayDrawable>) {
+    pub(super) fn draw_chrome(&self, area: Area, art: &mut Vec<OverlayDrawable>) {
         fill(art, area, "#0f172a");
         let total = self.entries.len().max(self.index + 1);
         let hint = if self.dirty() { "Save or Cancel" } else { "First line = title" };
@@ -216,6 +216,10 @@ impl Notebook {
             fill(art, button, if index == 5 { "#0f766e" } else { "#334155" });
             text(art, button.x + 10.0, button.y + 13.0, (*label).into());
         }
+    }
+
+    pub(super) fn draw(&self, area: Area, art: &mut Vec<OverlayDrawable>) {
+        self.draw_chrome(area, art);
         let (body, start, lines, rows) = self.layout(area);
         fill(art, body, if self.selected { "#1d4ed8" } else { "#000000" });
         if self.sensitive(&self.draft.text) {

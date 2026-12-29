@@ -9,8 +9,9 @@ const FOCUS_POLL: Duration = Duration::from_millis(300);
 
 pub(super) const OSD_CONTEXT: &str = "A floating round K button is drawn on the screen. You see one display at a time: \
     click K to switch to another display, since apps and dialogs may open there. Drag K away if it covers something. \
-    A blue Focus label beside K means the window with the keyboard focus is on another display; click it to go there. \
-    Recent history is limited. For multi-step tasks click K Notes and record findings immediately before leaving a page. \
+    A blue Focus label means the window with keyboard focus is on another display. Clicking it shows that display. \
+    Clicking outside an open K panel only closes it. \
+    Recent history is limited. For multi-page research click K Notes next to K and save findings before leaving a page. \
     Type a short title on the first line, then details on separate lines. Check Done for completed steps and click Save. \
     Use New note for another topic, Previous and Next to review. Review after waits and before answering; do not repeat \
     completed steps. Saved notes go to the caller even on timeout. Never record passwords, login codes or secrets. \
@@ -23,7 +24,7 @@ type OpenCapture = Box<dyn FnOnce(&AtomicBool) -> Result<SessionCapture, Platfor
 /// Carries the whole switch to the capture thread, so a cancelled command cannot leave it half done.
 pub(super) struct ViewRequest {
     open: OpenCapture,
-    commit: Box<dyn FnOnce() + Send>,
+    commit: Box<dyn FnOnce(PictureSize) + Send>,
     guard: opendyv_platform::lens::LensTransitionGuard,
     done: oneshot::Sender<Result<(), PlatformError>>,
 }
@@ -34,7 +35,8 @@ impl ViewRequest {
         let Self { open, commit, guard, done } = self;
         let (capture, result) = match open(cancel) {
             Ok(capture) => {
-                commit();
+                let size = capture.video.geometry();
+                commit(PictureSize { width: size.encoded_width, height: size.encoded_height });
                 (Some(capture), Ok(()))
             }
             Err(err) => (None, Err(err)),
@@ -61,7 +63,6 @@ struct State {
     executor: Arc<DesktopCommandExecutor>,
     window: Option<DesktopOverlay>,
     osd: Option<Osd>,
-    picture: Option<PictureSize>,
     changed_at: Option<Instant>,
     answer: Option<String>,
 }
@@ -85,14 +86,18 @@ impl Shared {
         }
     }
 
-    fn install(&self, view: usize, executor: DesktopCommandExecutor, window: Option<DesktopOverlay>) {
+    fn install(
+        &self,
+        view: usize,
+        executor: DesktopCommandExecutor,
+        window: Option<DesktopOverlay>,
+        picture: PictureSize,
+    ) {
         let old = {
             let mut state = self.state();
-            if let Some(picture) = state.picture {
-                executor.set_picture_size(picture);
-            }
+            executor.set_picture_size(picture);
             if let Some(osd) = &mut state.osd {
-                osd.show(view);
+                osd.show(view, picture);
             }
             state.changed_at = Some(Instant::now());
             (std::mem::replace(&mut state.executor, Arc::new(executor)), std::mem::replace(&mut state.window, window))
@@ -123,7 +128,6 @@ impl Desks {
                 osd.set_note_filter(switching.redactor.clone(), switching.provider.policy().clone());
                 osd
             }),
-            picture: None,
             changed_at: None,
             answer: None,
         };
@@ -205,7 +209,7 @@ impl Desks {
                     })
                     .inspect_err(|_| masks.set_desktop_overlay(old_link))
             }),
-            commit: Box::new(move || shared.install(view, executor, window)),
+            commit: Box::new(move |picture| shared.install(view, executor, window, picture)),
             guard,
             done,
         };
@@ -284,7 +288,6 @@ impl CommandRunner for Desks {
     fn set_picture_size(&self, picture: PictureSize) {
         {
             let mut state = self.shared.state();
-            state.picture = Some(picture);
             state.executor.set_picture_size(picture);
             if let Some(osd) = &mut state.osd {
                 osd.set_picture(picture);
