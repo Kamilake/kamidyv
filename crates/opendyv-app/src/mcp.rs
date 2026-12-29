@@ -22,7 +22,7 @@ use crate::preferences::{LauncherSlot, PrivacyDiagnostics, PrivacyOptions, resol
 use crate::privacy_args::{AppField, LensChoice, parse_app, parse_hotkey, parse_rect, parse_region, parse_title};
 use crate::runner::{
     ConfirmHandler, ConfirmResponse, ConfirmSource, RunOptions, SessionEvent, SessionHooks, SessionPrivacy,
-    ShutdownReason, command_kind_label, run_with_hooks,
+    ShutdownReason, TaskNote, command_kind_label, run_with_hooks,
 };
 use crate::update::{self, Installed, check};
 use crate::{DoctorReport, collect_diagnostics, inspect_doctor_auth};
@@ -79,7 +79,8 @@ fn tools() -> Value {
         {"name":"skydive_task",
          "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
              new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
-             approvals and failures yourself. `answer` is what Skydive sent when it ended the task, and the outcome \
+             approvals and failures yourself. Split independent research into separate calls. Optional `notes` are saved \
+             working notes, not verified results, and may survive a timeout. `answer` is what Skydive sent when it ended the task, and the outcome \
              `replied` means it wrote ink_text and stopped instead: read either to tell a result from a question or a \
              problem. On Windows, Skydive can switch between all displays. The local user can pause a task, which delays the result. Optional \
              privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
@@ -411,6 +412,8 @@ struct Summary {
     ink_text: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     answer: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<TaskNote>,
     executed_commands: usize,
     failed_commands: usize,
     safety_outcomes: Vec<SafetyOutcome>,
@@ -710,6 +713,8 @@ impl Active {
         opts.privacy.launcher_policy = Some(Arc::clone(&policy_slot));
         let privacy = opts.privacy.clone();
         opts.initial_prompt = Some(args.prompt);
+        let notes = Arc::default();
+        opts.task_notes = Some(Arc::clone(&notes));
         let timeout = tx.clone();
         let (mut limit_paused, mut reply_paused, mut idle_paused) = (paused.clone(), paused.clone(), paused);
         let shutdown = Box::pin(async move {
@@ -741,6 +746,7 @@ impl Active {
             let result = run.await;
             drop(keys);
             let mut summary = summary.lock().unwrap();
+            summary.notes = std::mem::take(&mut *notes.lock().unwrap());
             if let Err(err) = result {
                 summary.error = Some(err.to_string());
             }
@@ -1762,6 +1768,29 @@ mod tests {
         assert_eq!(data["executed_commands"], 2);
         assert_eq!(data["last_label"], "still working");
         assert!(elapsed >= Duration::from_secs(8) && elapsed < Duration::from_secs(9), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_notes_are_returned_on_timeout_without_becoming_an_answer() {
+        let (messages, mut responses) = mpsc::channel(4);
+        let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
+        let args = TaskArgs { prompt: "inspect".into(), deadline: Some(Instant::now()), mcp_edits: vec![] };
+        let active =
+            Active::start(json!(1), options(&[]), args, None, false, output, |opts, _, shutdown, _| async move {
+                shutdown.await;
+                opts.task_notes.unwrap().lock().unwrap().push(TaskNote {
+                    title: "North".into(),
+                    content: "1007\n2535".into(),
+                    completed: true,
+                });
+                Ok(())
+            });
+        active.job.await;
+        let response = responses.recv().await.unwrap();
+        let data = &response["result"]["structuredContent"];
+        assert_eq!(data["outcome"], "timeout");
+        assert_eq!(data["notes"], json!([{"title":"North", "content":"1007\n2535", "completed":true}]));
+        assert!(data.get("answer").is_none() && data.get("ink_text").is_none());
     }
 
     #[tokio::test(start_paused = true)]

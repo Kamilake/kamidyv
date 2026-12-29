@@ -1,5 +1,8 @@
 //! The floating K button and its menu, which Skydive operates by clicking what it sees.
 
+mod notes;
+
+use super::{PrivacyPolicyHandle, TaskNote, TokenRedactor};
 use opendyv_platform::overlay::{OverlayDrawable, OverlayStyle};
 use opendyv_platform::{DisplayInfo, PictureSize};
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
@@ -36,6 +39,7 @@ enum Page {
     Closed,
     Main,
     Answer,
+    Notes,
 }
 
 #[derive(Debug, PartialEq)]
@@ -56,6 +60,7 @@ pub(super) struct Osd {
     picture: Option<Point>,
     page: Page,
     answer: String,
+    notes: notes::Notebook,
     pointer: Option<Point>,
     /// The real pointer is still on the display shown before the switch.
     pointer_left_behind: bool,
@@ -82,6 +87,7 @@ impl Osd {
             picture: None,
             page: Page::Closed,
             answer: String::new(),
+            notes: notes::Notebook::default(),
             pointer: None,
             pointer_left_behind: false,
             pressed: None,
@@ -132,7 +138,10 @@ impl Osd {
 
     fn menu(&self, picture: Point) -> Area {
         let (bx, by) = self.button(picture);
-        let h = HEADER + (self.labels.len() + 1) as f64 * ROW_STEP + MARGIN;
+        if self.page == Page::Notes {
+            return notes::panel(picture, (bx, by));
+        }
+        let h = HEADER + (self.labels.len() + 2) as f64 * ROW_STEP + MARGIN;
         let gap = RADIUS + 12.0;
         let left = bx - gap - MENU_WIDTH;
         let x = if left >= MARGIN { left } else { bx + gap };
@@ -156,6 +165,7 @@ impl Osd {
 
     fn hit(&self, picture: Point, at: Point) -> bool {
         self.on_button(picture, at)
+            || self.notes_tab(picture).is_some_and(|area| area.contains(at))
             || (self.page != Page::Closed && self.menu(picture).contains(at))
             || self.hint(picture).is_some_and(|(area, ..)| area.contains(at))
     }
@@ -163,6 +173,9 @@ impl Osd {
     fn click(&mut self, picture: Point, at: Point) -> Route {
         if self.on_button(picture, at) {
             self.page = if self.page == Page::Closed { Page::Main } else { Page::Closed };
+        } else if let Some(tab) = self.notes_tab(picture).filter(|area| area.contains(at)) {
+            self.notes.open(tab, at);
+            self.page = Page::Notes;
         } else if let Some((_, view, _)) = self.hint(picture).filter(|(area, ..)| area.contains(at)) {
             return Route::Switch(view);
         } else if self.page == Page::Closed || !self.menu(picture).contains(at) {
@@ -170,12 +183,15 @@ impl Osd {
             return Route::Desktop;
         } else if self.page == Page::Main {
             let displays = self.labels.len();
-            match (0..=displays).find(|&row| self.row(picture, row).contains(at)) {
+            match (0..=displays + 1).find(|&row| self.row(picture, row).contains(at)) {
                 Some(row) if row == displays => self.page = Page::Answer,
+                Some(row) if row == displays + 1 => self.page = Page::Notes,
                 Some(row) if row == self.view => self.page = Page::Closed,
                 Some(row) => return Route::Switch(row),
                 None => {}
             }
+        } else if self.page == Page::Notes {
+            return self.notes.click(self.menu(picture), at, &mut self.page);
         } else if self.send(picture).contains(at) {
             return self.finish();
         } else if self.back(picture).contains(at) {
@@ -264,6 +280,12 @@ impl Osd {
                 Some(at) if !std::mem::take(&mut self.dragged) => self.click(picture, at),
                 _ => Route::Desktop,
             },
+            CommandKind::Text | CommandKind::Press | CommandKind::Hotkey | CommandKind::Hold | CommandKind::Scroll
+                if self.page == Page::Notes =>
+            {
+                let area = self.menu(picture);
+                self.notes.input(cmd, &mut self.page, area)
+            }
             CommandKind::Scroll if self.pointer.is_some_and(|at| self.hit(picture, at)) => Route::Handled,
             CommandKind::Text if self.page == Page::Answer => {
                 let text = cmd.text.as_deref().unwrap_or_default();
@@ -288,10 +310,45 @@ impl Osd {
         }
     }
 
+    fn notes_tab(&self, picture: Point) -> Option<Area> {
+        if self.page != Page::Closed || picture.0 < 400.0 || picture.1 < 240.0 {
+            return None;
+        }
+        let (bx, by) = self.button(picture);
+        let width = if self.notes.count() == 0 { 112.0 } else { 280.0 };
+        let left = (bx - width / 2.0).clamp(MARGIN, picture.0 - width - MARGIN);
+        let above = by >= picture.1 / 2.0;
+        let gap = RADIUS + 8.0;
+        let space = if above { by } else { picture.1 - by };
+        let height = self.notes.tab_height(space - gap - MARGIN);
+        let top = if above { by - gap - height } else { by + gap };
+        Some(Area { x: left, y: top, w: width, h: height })
+    }
+
+    pub(super) fn set_note_filter(&mut self, redactor: TokenRedactor, policy: PrivacyPolicyHandle) {
+        self.notes.redactor = redactor;
+        self.notes.policy = Some(policy);
+    }
+
+    pub(super) fn saved_notes(&self) -> Vec<TaskNote> {
+        self.notes.saved()
+    }
+
+    pub(super) fn draw_notes(&self) -> Vec<OverlayDrawable> {
+        let Some(picture) = self.picture else { return Vec::new() };
+        let mut art = Vec::new();
+        if let Some(tab) = self.notes_tab(picture) {
+            self.notes.draw_tab(tab, &mut art);
+        } else if self.page == Page::Notes {
+            self.notes.draw(self.menu(picture), &mut art);
+        }
+        art
+    }
+
     pub(super) fn draw(&self) -> Vec<OverlayDrawable> {
         let Some(picture) = self.picture else { return Vec::new() };
         let mut art = Vec::new();
-        if self.page != Page::Closed {
+        if matches!(self.page, Page::Main | Page::Answer) {
             self.draw_menu(picture, &mut art);
         }
         if let Some((area, _, label)) = self.hint(picture) {
@@ -326,6 +383,7 @@ impl Osd {
                 row(self.row(picture, index), color, format!("{label}{viewing}{focus}"));
             }
             row(self.row(picture, self.labels.len()), "#1d4ed8", "Finish task".into());
+            row(self.row(picture, self.labels.len() + 1), "#0f766e", "K Notes".into());
         } else {
             let skip = self.answer.chars().count().saturating_sub(SHOWN_ANSWER_CHARS);
             let tail: String = self.answer.chars().skip(skip).map(|c| if c == '\n' { ' ' } else { c }).collect();
@@ -384,6 +442,65 @@ mod tests {
     fn click(osd: &mut Osd, point: Point) -> Route {
         assert_eq!(osd.route(&at(CommandKind::Move, point)), Route::Desktop);
         osd.route(&CommandBody::empty(CommandKind::Click))
+    }
+
+    #[test]
+    fn notes_stay_in_video_across_displays_and_do_not_finish_the_task() {
+        let mut osd = osd();
+        let tab = middle(osd.notes_tab(PICTURE).unwrap());
+        assert_eq!(click(&mut osd, tab), Route::Handled);
+        let panel = osd.menu(PICTURE);
+        let button = |index| middle(notes::control(panel, index));
+        let write = |value: &str| CommandBody { text: Some(value.into()), ..CommandBody::empty(CommandKind::Text) };
+        assert_eq!(osd.route(&write("North")), Route::Handled);
+        let enter = CommandBody { key: Some("Enter".into()), ..CommandBody::empty(CommandKind::Press) };
+        assert_eq!(osd.route(&enter), Route::Handled);
+        assert_eq!(osd.route(&write("1007 received\n2535 shipped")), Route::Handled);
+        assert_eq!(click(&mut osd, button(2)), Route::Refused("save_or_cancel_note"));
+        assert!(osd.saved_notes().is_empty());
+        assert_eq!(click(&mut osd, button(3)), Route::Handled);
+        assert_eq!(click(&mut osd, button(5)), Route::Handled);
+        assert_eq!(osd.page, Page::Closed);
+        osd.show(2);
+        let tab = middle(osd.notes_tab(PICTURE).unwrap());
+        click(&mut osd, tab);
+        let private =
+            |item: &OverlayDrawable| matches!(item, OverlayDrawable::Label { text, .. } if text.contains("1007"));
+        assert!(osd.draw_notes().iter().any(private));
+        assert!(!osd.draw().iter().any(private));
+        click(&mut osd, button(2));
+        osd.route(&write("South\n5214"));
+        click(&mut osd, button(5));
+        let list = osd.notes_tab(PICTURE).unwrap();
+        click(&mut osd, (list.x + 20.0, list.y + ROW + 5.0));
+        assert!(osd.draw_notes().iter().any(private));
+        osd.route(&write("discard this"));
+        click(&mut osd, button(4));
+        let saved = osd.saved_notes();
+        assert_eq!(saved.len(), 2);
+        assert!(saved[0].completed && !saved[1].completed);
+        assert_eq!(saved[0].title, "North");
+        assert_eq!(saved[0].content, "1007 received\n2535 shipped");
+        assert_eq!(saved[1].content, "5214");
+        assert!(osd.answer.is_empty());
+    }
+
+    #[test]
+    fn long_notes_scroll_back_from_the_end_and_reject_secrets() {
+        let mut osd = osd();
+        osd.page = Page::Notes;
+        osd.notes.redactor = TokenRedactor::new(Some("test-secret".into()));
+        let write = |value: &str| CommandBody { text: Some(value.into()), ..CommandBody::empty(CommandKind::Text) };
+        assert_eq!(osd.route(&write("PASSWORD=example")), Route::Refused("sensitive_note"));
+        assert_eq!(osd.route(&write("test-")), Route::Handled);
+        assert_eq!(osd.route(&write("secret")), Route::Refused("sensitive_note"));
+        assert_eq!(osd.route(&write(&"x".repeat(8192))), Route::Refused("note_too_long"));
+        assert_eq!(osd.route(&write(&"\nrecord".repeat(32))), Route::Handled);
+        let tail = |item: &OverlayDrawable| matches!(item, OverlayDrawable::Label { text, .. } if text.ends_with('|'));
+        assert!(osd.draw_notes().iter().any(tail));
+        let scroll = CommandBody { dy: Some(-120.0), ..CommandBody::empty(CommandKind::Scroll) };
+        assert_eq!(osd.route(&scroll), Route::Handled);
+        assert!(!osd.draw_notes().iter().any(tail));
     }
 
     #[test]

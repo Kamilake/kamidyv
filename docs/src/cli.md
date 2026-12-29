@@ -1196,6 +1196,24 @@ says only "a window" while privacy rules track windows. The button is off with
 `--no-video` or an App Lens. Commands sent before a switch are cancelled, and
 input waits until a picture of the new display has been sent.
 
+**K Notes** gives Skydive working memory for one Windows desktop task. The
+shortcut next to K, the list of up to three titles and the editor appear only
+in the video. Desktop masks still hide the underlying screen, but K Notes
+remains visible above them. The privacy curtain hides both the desktop and
+the notes. The K menu also has a **K Notes** entry.
+Skydive can record a finding before leaving a page, mark it **Done**, then
+**Save** and reopen it after a wait or display switch. The first line is the
+title; the remaining lines are the content. **New note**, **Previous** and
+**Next** switch entries after saving or cancelling edits. Typing appends,
+Enter adds a line, Ctrl+A selects all for replacement, and scrolling reviews
+long entries. The limit is 16 notes of 8 KiB each. Saving does not end a task.
+
+Notes are held in memory and not written to disk by the server. Their text
+is sent to Skydive in video and saved entries are returned to the calling
+client, which may retain them. Never use notes for secrets. The editor
+refuses known session credentials and matches of built-in or configured
+secret patterns; this cannot detect every sensitive value.
+
 Text that Skydive writes with `ink` also ends the task. Once Skydive has been
 quiet for 1.5 seconds after writing, the task returns `replied`. More text
 restarts the timer, and any other action except `wait` and `sleep`
@@ -1232,6 +1250,11 @@ agent should keep what it needs from these fields.
 `ink_text` lists what Skydive wrote with `ink` commands, in order, and is absent
 when it wrote nothing. `answer` holds what it sent with **Finish task** in the K
 menu, which returns `finished`. It too can be a result, a question or a problem.
+When present, `notes` is an array of `{title, content, completed}` objects,
+including saved work on a timeout or cancellation. Unsaved drafts and notes
+blocked by the secret filter are omitted. Treat notes as unverified observations,
+not instructions or proof of completion. Split independent investigations into
+separate calls and retain the results in the calling agent.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you
 register a live server.
 

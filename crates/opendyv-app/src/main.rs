@@ -415,6 +415,7 @@ impl SessionFlags {
             pause_keys: false,
             pause: None,
             osd: false,
+            task_notes: None,
         }
     }
 }

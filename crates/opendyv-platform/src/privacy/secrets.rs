@@ -1,7 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", test))]
 use regex::Regex;
 use regex::RegexBuilder;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
@@ -20,7 +19,6 @@ pub enum SecretPattern {
 
 struct Compiled {
     pattern: SecretPattern,
-    #[cfg(any(target_os = "linux", test))]
     regex: Regex,
 }
 
@@ -54,6 +52,14 @@ impl SecretPatterns {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn contains_secret(&self, text: &str) -> bool {
+        signatures::PRIVATE_KEY.is_match(text)
+            || signatures::SIGNATURES
+                .iter()
+                .chain(self.0.iter().map(|entry| &entry.regex))
+                .any(|regex| regex.is_match(text))
     }
 
     pub(super) fn extend(&mut self, other: &Self) {
@@ -107,35 +113,20 @@ impl TryFrom<Vec<SecretPattern>> for SecretPatterns {
             if hir.properties().minimum_len().is_none_or(|len| len == 0) {
                 return Err("secret patterns must not match empty text".to_owned());
             }
-            #[cfg(not(any(target_os = "linux", test)))]
-            drop(regex);
-            compiled.0.push(Arc::new(Compiled {
-                pattern,
-                #[cfg(any(target_os = "linux", test))]
-                regex,
-            }));
+            compiled.0.push(Arc::new(Compiled { pattern, regex }));
         }
         Ok(compiled)
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-mod scan {
-    use super::*;
-    use crate::privacy::ProbeError;
-    use std::ops::Range;
+mod signatures {
+    use regex::Regex;
     use std::sync::LazyLock;
 
-    static PRIVATE_KEY: LazyLock<Regex> =
+    pub(super) static PRIVATE_KEY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----").expect("PEM header"));
 
-    #[derive(Debug, PartialEq)]
-    pub(in crate::privacy) enum Matches {
-        Node,
-        Ranges(Vec<Range<i32>>),
-    }
-
-    static SIGNATURES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    pub(super) static SIGNATURES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [
             r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
             r"(?i:bearer)[ \t]+[A-Za-z0-9._~+/-]+=*",
@@ -146,6 +137,20 @@ mod scan {
         .map(|source| Regex::new(source).expect("built-in secret pattern"))
         .into()
     });
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod scan {
+    use super::signatures::{PRIVATE_KEY, SIGNATURES};
+    use super::*;
+    use crate::privacy::ProbeError;
+    use std::ops::Range;
+
+    #[derive(Debug, PartialEq)]
+    pub(in crate::privacy) enum Matches {
+        Node,
+        Ranges(Vec<Range<i32>>),
+    }
 
     pub(in crate::privacy) struct Scan<'a> {
         patterns: &'a SecretPatterns,
@@ -234,6 +239,14 @@ mod tests {
             panic!("expected range masking")
         };
         hits
+    }
+
+    #[test]
+    fn note_filter_checks_built_in_and_configured_patterns() {
+        let patterns = SecretPatterns::try_from(vec![SecretPattern::Literal("private example".into())]).unwrap();
+        assert!(patterns.contains_secret("title\nprivate example"));
+        assert!(patterns.contains_secret("title\nPASSWORD=example"));
+        assert!(!patterns.contains_secret("title\nNorth 1234"));
     }
 
     #[test]

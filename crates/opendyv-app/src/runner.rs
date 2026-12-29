@@ -85,6 +85,13 @@ impl Clone for GhostOptions {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct TaskNote {
+    pub title: String,
+    pub content: String,
+    pub completed: bool,
+}
+
 #[derive(Clone)]
 pub struct RunOptions {
     pub record_procedure: bool,
@@ -120,6 +127,7 @@ pub struct RunOptions {
     pub pause: Option<watch::Receiver<bool>>,
     /// Only `opendyv mcp` sets it: draw the K menu, which switches displays and sends the answer.
     pub osd: bool,
+    pub task_notes: Option<Arc<Mutex<Vec<TaskNote>>>>,
 }
 
 impl RunOptions {
@@ -463,12 +471,12 @@ const RESUMED_PROMPT: &str = "I paused you and have now resumed. Commands you se
 
 pub(crate) const CURTAIN_RESUME: &str = "Curtain up. Enter /curtain locally after unlocking to resume.";
 
-impl EventLoopConfig {
+impl TokenRedactor {
     /// Keeps line breaks and indentation; escape sequences and other control characters go.
     /// It redacts before that, because a broken sequence can swallow the start of a secret, and
     /// again after it, because a sequence can split one.
     fn written(&self, text: &str, max_bytes: usize) -> String {
-        let text = self.redactor.redact(text);
+        let text = self.redact(text);
         let mut out = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -484,9 +492,11 @@ impl EventLoopConfig {
                 out.push(ch);
             }
         }
-        truncate_utf8(&self.redactor.redact(&out), max_bytes)
+        truncate_utf8(&self.redact(&out), max_bytes)
     }
+}
 
+impl EventLoopConfig {
     fn emit(&self, event: SessionEvent) {
         let Some(observe) = &self.observe else { return };
         let safe = |text: &str| self.redactor.safe(text);
@@ -496,9 +506,9 @@ impl EventLoopConfig {
             SessionEvent::Safety { outcome, explanation } => {
                 SessionEvent::Safety { outcome, explanation: explanation.as_deref().map(diagnostic) }
             }
-            SessionEvent::Answer(text) => SessionEvent::Answer(self.written(&text, 8 * 1024)),
+            SessionEvent::Answer(text) => SessionEvent::Answer(self.redactor.written(&text, 8 * 1024)),
             SessionEvent::Action { seq, kind, non_default_click, text } => {
-                let text = text.map(|text| self.written(&text, 1024)).filter(|text| !text.trim().is_empty());
+                let text = text.map(|text| self.redactor.written(&text, 1024)).filter(|text| !text.trim().is_empty());
                 SessionEvent::Action { seq, kind, non_default_click, text }
             }
             SessionEvent::CommandResult { seq, command_id, kind, ok, error, output } => SessionEvent::CommandResult {
@@ -6804,6 +6814,7 @@ async fn run_on_desktop(
             let (requests, receiver) = std::sync::mpsc::channel();
             view_requests = Some(receiver);
             switching = Some(desks::Switching {
+                redactor: TokenRedactor(Some(creds.clone())),
                 widths: displays.iter().map(|d| opts.capture_width(d.width, d.height, on_desktop)).collect(),
                 displays,
                 view,
@@ -6845,6 +6856,7 @@ async fn run_on_desktop(
     let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
     let provider = Arc::clone(&privacy.provider);
     let executor = desks::Desks::new(executor, desktop_overlay, Arc::clone(&overlay), switching);
+    let video_controls = executor.video_controls();
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
@@ -6853,6 +6865,9 @@ async fn run_on_desktop(
             let mut capture =
                 SessionCapture::open(config, preview, annotations, provider, lens, max_width, fps, cancel)?;
             capture.requests = view_requests;
+            if let Some(controls) = video_controls {
+                capture.video.set_video_controls(controls);
+            }
             Ok(capture)
         },
         async |shutdown| {
@@ -7014,6 +7029,9 @@ async fn run_on_desktop(
         shutdown,
     )
     .await;
+    if let Some(notes) = opts.task_notes {
+        *notes.lock().unwrap() = executor.saved_notes();
+    }
     ensure!(!input_failed, "Ghost input failed. The session stopped.");
     if let Some(summary) = summary {
         let report = summary.get().copied().unwrap_or_default();

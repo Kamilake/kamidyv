@@ -10,6 +10,10 @@ const FOCUS_POLL: Duration = Duration::from_millis(300);
 pub(super) const OSD_CONTEXT: &str = "A floating round K button is drawn on the screen. You see one display at a time: \
     click K to switch to another display, since apps and dialogs may open there. Drag K away if it covers something. \
     A blue Focus label beside K means the window with the keyboard focus is on another display; click it to go there. \
+    Recent history is limited. For multi-step tasks click K Notes and record findings immediately before leaving a page. \
+    Type a short title on the first line, then details on separate lines. Check Done for completed steps and click Save. \
+    Use New note for another topic, Previous and Next to review. Review after waits and before answering; do not repeat \
+    completed steps. Saved notes go to the caller even on timeout. Never record passwords, login codes or secrets. \
     When the task is done, or when you have a question or cannot continue, click K, choose Finish task, type \
     everything the caller needs and click Send. That ends the session.";
 
@@ -42,6 +46,7 @@ impl ViewRequest {
 }
 
 pub(super) struct Switching {
+    pub(super) redactor: TokenRedactor,
     pub(super) displays: Vec<DisplayInfo>,
     pub(super) view: usize,
     pub(super) widths: Vec<u32>,
@@ -64,6 +69,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     overlay: Arc<OverlayState>,
+    video_controls: Arc<OverlayState>,
 }
 
 impl Shared {
@@ -72,9 +78,10 @@ impl Shared {
     }
 
     fn draw(&self) {
-        let controls = self.state().osd.as_ref().map(Osd::draw);
-        if let Some(controls) = controls {
-            self.overlay.set_controls(controls);
+        let state = self.state();
+        if let Some(osd) = &state.osd {
+            self.overlay.set_controls(osd.draw());
+            self.video_controls.set_controls(osd.draw_notes());
         }
     }
 
@@ -111,12 +118,25 @@ impl Desks {
         let state = State {
             executor: Arc::new(executor),
             window,
-            osd: switching.as_ref().map(|switching| Osd::new(&switching.displays, switching.view)),
+            osd: switching.as_ref().map(|switching| {
+                let mut osd = Osd::new(&switching.displays, switching.view);
+                osd.set_note_filter(switching.redactor.clone(), switching.provider.policy().clone());
+                osd
+            }),
             picture: None,
             changed_at: None,
             answer: None,
         };
-        Self { shared: Arc::new(Shared { state: Mutex::new(state), overlay }), switching }
+        let shared = Arc::new(Shared { state: Mutex::new(state), overlay, video_controls: Arc::default() });
+        Self { shared, switching }
+    }
+
+    pub(super) fn video_controls(&self) -> Option<Arc<OverlayState>> {
+        self.switching.as_ref().map(|_| Arc::clone(&self.shared.video_controls))
+    }
+
+    pub(super) fn saved_notes(&self) -> Vec<TaskNote> {
+        self.shared.state().osd.as_ref().map(Osd::saved_notes).unwrap_or_default()
     }
 
     pub(super) fn active(&self) -> Arc<DesktopCommandExecutor> {
@@ -173,11 +193,16 @@ impl Desks {
         let annotations = (Arc::clone(&self.shared.overlay), link);
         let (width, fps, masks) = (switching.widths[view], switching.fps, Arc::clone(provider));
         let shared = Arc::clone(&self.shared);
+        let controls = Arc::clone(&self.shared.video_controls);
         let (done, opened) = oneshot::channel();
         let request = ViewRequest {
             open: Box::new(move |cancel| {
                 let preview = GhostPreview::default();
                 SessionCapture::open(config, preview, annotations, Arc::clone(&masks), None, width, fps, cancel)
+                    .map(|mut capture| {
+                        capture.video.set_video_controls(controls);
+                        capture
+                    })
                     .inspect_err(|_| masks.set_desktop_overlay(old_link))
             }),
             commit: Box::new(move || shared.install(view, executor, window)),

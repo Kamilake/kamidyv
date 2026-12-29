@@ -19,6 +19,8 @@ use opendyv_transceiver::{SessionConfig, SkydiveSession};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 const FRAME: Duration = Duration::from_millis(250);
+#[path = "osd_probe/notes.rs"]
+mod notes;
 const LIMIT: Duration = Duration::from_secs(120);
 const NTP_UNIX_EPOCH_OFFSET_MS: u64 = 2_208_988_800_000;
 
@@ -752,6 +754,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--dump", dir] => dump(Path::new(dir)),
+        ["--live", "--notes", mode @ ("off" | "on" | "hidden")] => notes::run(mode).await,
         ["--live", "--wait", args @ ..] => {
             let mut trial = WaitTrial::default();
             let mut delays = Vec::new();
@@ -832,7 +835,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: osd_probe --dump DIR | --live [--cover | --portrait | \
+            "usage: osd_probe --dump DIR | --live [--cover | --portrait | --notes off|on|hidden | \
              --wait [--export] [--wide] [--progress] [--launch] [--half-rate] [--prelude] [--osd] [--context | --context-only] \
              [--on-complete | --nudge] SECONDS ...]"
         ),

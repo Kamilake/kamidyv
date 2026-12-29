@@ -315,6 +315,7 @@ pub struct H264ScreenCapturer {
     teardown_verified: Option<bool>,
     pipewire_identity: Option<PipeWireStreamIdentity>,
     annotations: Option<Annotations>,
+    video_controls: Option<Annotations>,
     composited_revision: u64,
     desktop: Option<OverlayLink>,
     desktop_showed: bool,
@@ -432,6 +433,7 @@ impl H264ScreenCapturer {
             teardown_verified: None,
             pipewire_identity,
             annotations: None,
+            video_controls: None,
             composited_revision: 0,
             desktop: None,
             desktop_showed: false,
@@ -450,6 +452,10 @@ impl H264ScreenCapturer {
     pub fn set_annotations(&mut self, overlay: Arc<OverlayState>) {
         self.annotations = Some(Annotations::new(overlay));
         self.composited_revision = 0;
+    }
+
+    pub fn set_video_controls(&mut self, overlay: Arc<OverlayState>) {
+        self.video_controls = Some(Annotations::new(overlay));
     }
 
     /// Leaves the drawings out of encoded frames while `link`'s window shows them on the
@@ -996,6 +1002,10 @@ impl H264ScreenCapturer {
                     {
                         preview.publish(self.target_width as u32, self.target_height as u32, rgba);
                     }
+                }
+                if let Some(controls) = &mut self.video_controls {
+                    let size = (self.target_width, self.target_height);
+                    controls.paint(rgba, size.0, size.1, size);
                 }
                 rgba.as_slice()
             }

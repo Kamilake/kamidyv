@@ -625,6 +625,35 @@ fn overlapping_exclusions_hide_their_union() {
 }
 
 #[test]
+fn video_controls_cover_masked_desktop_pixels_but_not_the_curtain() {
+    use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, CommandStyle};
+
+    let source = (1280, 720);
+    let provider = provider(PrivacyPolicy::default());
+    let desktop = with_blocks(source, &[(352, 240, 416, 480)]);
+    let mut capturer = masked(source, 640, vec![desktop; 3], &provider);
+    let controls = Arc::new(OverlayState::new());
+    let mut fill = CommandBody::empty(CommandKind::Fill);
+    fill.from = Some(CommandPoint { x: 0.35, y: 0.35 });
+    fill.to = Some(CommandPoint { x: 0.65, y: 0.65 });
+    fill.style = Some(CommandStyle { color: Some("#ff00ff".into()), ..Default::default() });
+    controls.apply_command(&fill);
+    capturer.set_video_controls(controls);
+    let mut decoder = Decoder::new().unwrap();
+    let mut next = || decode(&mut decoder, &capturer.capture_and_encode().unwrap());
+    let clear = next();
+    let decoy = (180, 128, 204, 232);
+    assert!(dark_share(&clear, 640, decoy) < 0.1);
+    let zone = region("notes", RegionKind::Exclude, (320, 180, 960, 540), source);
+    provider.policy().update(PolicyEdit::AddRegion(zone), PolicyOrigin::Profile).unwrap();
+    let masked = next();
+    assert!(dark_share(&masked, 640, decoy) > 0.9);
+    assert!(magenta_pixels(&masked) > 1000);
+    provider.policy().update(PolicyEdit::SetCurtain(true), PolicyOrigin::Session).unwrap();
+    assert_eq!(magenta_pixels(&next()), 0);
+}
+
+#[test]
 fn curtain_blacks_out_the_stream_and_lifts_with_a_fresh_idr() {
     let source = (1280, 720);
     let blocks = blocks(source);
