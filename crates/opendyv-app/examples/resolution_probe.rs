@@ -9,9 +9,9 @@ use opendyv_protocol::{CommandUpdateOp, ServerEvent};
 use opendyv_transceiver::{SessionConfig, SkydiveSession};
 use tokio::time::{Instant, interval, timeout};
 
-fn x264(source: u32, cap: u32, rgb: [u8; 3]) -> Result<EncodedVideoFrame> {
-    let width = cap.min(source) & !1;
-    let height = ((width * 720 + source / 2) / source) * 2;
+fn x264(source: &DisplayInfo, cap: u32, rgb: [u8; 3]) -> Result<EncodedVideoFrame> {
+    let width = cap.min(source.width) & !1;
+    let height = ((width * (source.height / 2) + source.width / 2) / source.width) * 2;
     let [red, green, blue] = rgb;
     let pattern = format!(
         "color=white:s={width}x{height}:r=4,drawbox=x=iw/4:y=ih/4:w=iw/2:h=ih/2:color=0x{red:02x}{green:02x}{blue:02x}:t=fill"
@@ -35,8 +35,9 @@ fn x264(source: u32, cap: u32, rgb: [u8; 3]) -> Result<EncodedVideoFrame> {
 
 fn native(display: DisplayInfo, cap: u32, rgb: [u8; 3]) -> Result<EncodedVideoFrame> {
     let width = display.width as usize;
-    let mut rgba = vec![255; width * 1440 * 4];
-    for row in rgba.chunks_exact_mut(width * 4).skip(360).take(720) {
+    let height = display.height as usize;
+    let mut rgba = vec![255; width * height * 4];
+    for row in rgba.chunks_exact_mut(width * 4).skip(height / 4).take(height / 2) {
         for pixel in &mut row.as_chunks_mut::<4>().0[width / 4..3 * width / 4] {
             pixel[..3].copy_from_slice(&rgb);
         }
@@ -87,17 +88,13 @@ async fn main() -> Result<()> {
     let live = args.next_if(|arg| arg == "--live").is_some();
     let external = args.next_if(|arg| arg == "--x264").is_some();
     let width: u32 = args.next().expect("source width").parse()?;
-    ensure!(matches!(width, 3440 | 5120));
-    let display = DisplayInfo {
-        id: 1,
-        name: "Synthetic".into(),
-        x: 0,
-        y: 0,
-        width,
-        height: 1440,
-        scale_factor: 1.0,
-        is_primary: true,
+    let height = match width {
+        3440 | 5120 => 1440,
+        3840 => 2160,
+        _ => anyhow::bail!("expected source width 3440, 3840 or 5120"),
     };
+    let display =
+        DisplayInfo { id: 1, name: "Synthetic".into(), x: 0, y: 0, width, height, scale_factor: 1.0, is_primary: true };
     for arg in args {
         let cap: u32 = arg.parse()?;
         let (color, rgb) = match uuid::Uuid::new_v4().as_bytes()[0] % 3 {
@@ -106,7 +103,7 @@ async fn main() -> Result<()> {
             _ => ("blue", [0, 0, 220]),
         };
         ensure!((16..=width).contains(&cap));
-        let frame = if external { x264(width, cap, rgb)? } else { native(display.clone(), cap, rgb)? };
+        let frame = if external { x264(&display, cap, rgb)? } else { native(display.clone(), cap, rgb)? };
         ensure!(frame.is_keyframe && !frame.annex_b.is_empty());
         println!("{width} cap={cap} encoded={}x{}", frame.width, frame.height);
         if live {

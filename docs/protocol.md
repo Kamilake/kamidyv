@@ -159,6 +159,18 @@ cargo run -p opendyv-app --example resolution_probe -- --live 5120 3584 3840
 cargo run -p opendyv-app --example resolution_probe -- --live --x264 5120 3840 3841 3842 3904
 ```
 
+### 4K video reception
+
+On 2026-12-29 the same 4 fps color test with a synthetic 3840x2160 source
+and OpenH264 returned the correct color in all three sessions at 2720x1530
+(exactly 16:9). Both sessions at the next even width, 2722x1532, closed
+after one frame. The next exact 16:9 size, 2752x1548, and native 3840x2160
+also closed after one frame. These observations are not a service guarantee.
+
+```sh
+cargo run -p opendyv-app --example resolution_probe -- --live 3840 2720 2722 2752 3840
+```
+
 ### Task recall after a video wait
 
 On 2026-12-29, a synthetic desktop reproduced a spontaneous `ink` question

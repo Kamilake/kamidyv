@@ -327,11 +327,11 @@ session ends the run.
   | --- | --- |
   | 5120x1440 | 3840x1080 |
   | 3440x1440 | 3136x1312 |
-  | 3840x2160 | 2560x1440 |
+  | 3840x2160 | 2720x1530 |
   | 2560x1440, 2560x1080, 1920x1200, 1920x1080, 1600x900, 1366x768 | Native resolution |
   | Other displays, GUI and ghost sessions | Up to 1280 pixels wide |
 
-  The ultrawide presets come from [live video tests](protocol.md#ultrawide-video-reception),
+  The [ultrawide](protocol.md#ultrawide-video-reception) and [4K](protocol.md#4k-video-reception) presets come from live tests,
   not a guaranteed service limit. Width caps round down to even pixels;
   height rounds to the nearest even pixel. Use `3096` (3096x1296) for an
   exact 43:18 ratio on a 3440x1440 display.
