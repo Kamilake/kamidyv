@@ -514,9 +514,11 @@ impl EventLoopConfig {
             SessionEvent::Safety { outcome, explanation } => {
                 SessionEvent::Safety { outcome, explanation: explanation.as_deref().map(diagnostic) }
             }
-            SessionEvent::Answer(text) => SessionEvent::Answer(self.redactor.written(&text, 8 * 1024)),
+            SessionEvent::Answer(text) => SessionEvent::Answer(self.redactor.written(&text, MAX_EVENT_BYTES)),
             SessionEvent::Action { seq, kind, non_default_click, text } => {
-                let text = text.map(|text| self.redactor.written(&text, 1024)).filter(|text| !text.trim().is_empty());
+                let text = text
+                    .map(|text| self.redactor.written(&text, MAX_EVENT_BYTES))
+                    .filter(|text| !text.trim().is_empty());
                 SessionEvent::Action { seq, kind, non_default_click, text }
             }
             SessionEvent::CommandResult { seq, command_id, kind, ok, error, output } => SessionEvent::CommandResult {
@@ -11342,14 +11344,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hook_keeps_long_multibyte_ink_and_answers() {
+        let (config, mut events) = observed_config();
+        let text = "\u{ac00}".repeat(4000);
+        let ink = serde_json::json!({"type":"computer.ink","tool":"text1","text":text});
+        config.action(1, &serde_json::from_value(ink).unwrap());
+        config.emit(SessionEvent::Answer(text.clone()));
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::Action { text: Some(value), .. } if value == text));
+        assert!(matches!(events.try_recv().unwrap(), SessionEvent::Answer(value) if value == text));
+    }
+
+    #[test]
     fn hook_redacts_an_ink_secret_split_by_an_escape_sequence() {
         let (config, mut events) = observed_config();
-        for padding in [0, 1020] {
+        for padding in [0, 1020, MAX_EVENT_BYTES - 4] {
             let written = format!("{}synthetic-\x1b[31mtest-token acct-\x07synthetic", "x".repeat(padding));
             let command = serde_json::json!({"type":"computer.ink","tool":"text1","text":written});
             config.action(1, &serde_json::from_value(command).unwrap());
             let SessionEvent::Action { text: Some(text), .. } = events.try_recv().unwrap() else { panic!() };
-            assert!(text.len() <= 1024 && text.starts_with(&"x".repeat(padding.min(1000))), "{text}");
+            assert!(text.len() <= MAX_EVENT_BYTES && text.starts_with(&"x".repeat(padding.min(MAX_EVENT_BYTES - 32))));
             for part in ["synth", "token", "acct", "[31m"] {
                 assert!(!text.contains(part), "{padding}: {part} left in {text}");
             }

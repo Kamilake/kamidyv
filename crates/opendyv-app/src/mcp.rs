@@ -79,7 +79,7 @@ fn tools() -> Value {
         {"name":"skydive_task",
          "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
              new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
-             approvals and failures yourself. Split independent research into separate calls. On `timeout` or `idle`, \
+             approvals and failures yourself. Consider separate calls for independent research. On `timeout` or `idle`, \
              check `notes` and any unsaved `note_draft` for partial working notes, not verified results. \
              `answer` is what Skydive sent when it ended the task, and the outcome \
              `replied` means it wrote ink_text and stopped instead: read either to tell a result from a question or a \
@@ -562,7 +562,7 @@ impl Summary {
                 *self.step().commands.entry(command_kind_label(&kind).to_string()).or_default() += 1;
                 let mut message = format!("starting {}", command_kind_label(&kind));
                 if let Some(text) = text {
-                    message = format!("{message}: {}", sanitize_diagnostic_text(&text));
+                    message = format!("{message}: {}", report_line(&text));
                     self.ink_text.push(text);
                 }
                 message
@@ -607,7 +607,7 @@ impl Summary {
                 "task finished".into()
             }
             SessionEvent::Answer(answer) => {
-                let message = format!("answer: {}", sanitize_diagnostic_text(&answer));
+                let message = format!("answer: {}", report_line(&answer));
                 self.answer = Some(answer);
                 stop(tx, "finished");
                 message

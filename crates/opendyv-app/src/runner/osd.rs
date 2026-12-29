@@ -5,7 +5,7 @@ mod notes;
 use super::{PrivacyPolicyHandle, TaskNote, TaskNotes, TokenRedactor};
 use opendyv_platform::overlay::{OverlayDrawable, OverlayStyle};
 use opendyv_platform::{DisplayInfo, Hotkey, PictureSize};
-use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, MAX_EVENT_BYTES};
 
 const RADIUS: f64 = 28.0;
 const MENU_WIDTH: f64 = 400.0;
@@ -14,7 +14,6 @@ const ROW: f64 = 50.0;
 const ROW_STEP: f64 = 58.0;
 const MARGIN: f64 = 10.0;
 const DRAG_SLOP: f64 = 5.0;
-const MAX_ANSWER_BYTES: usize = 8 * 1024;
 const SHOWN_ANSWER_CHARS: usize = 32;
 const SHOWN_APP_CHARS: usize = 24;
 
@@ -313,7 +312,7 @@ impl Osd {
             CommandKind::Scroll if self.pointer.is_some_and(|at| self.hit(picture, at)) => Route::Handled,
             CommandKind::Text if self.page == Page::Answer => {
                 let text = cmd.text.as_deref().unwrap_or_default();
-                if self.answer.len() + text.len() > MAX_ANSWER_BYTES {
+                if self.answer.len() + text.len() > MAX_EVENT_BYTES {
                     return Route::Refused("answer_too_long");
                 }
                 self.answer.push_str(text);
@@ -680,6 +679,18 @@ mod tests {
         assert_eq!(click(&mut osd, middle(area)), Route::Switch(2));
         osd.show(2, PictureSize { width: 1920, height: 1080 });
         assert!(osd.hint(PICTURE).is_none());
+    }
+
+    #[test]
+    fn answer_accepts_multiple_chunks_up_to_the_event_budget() {
+        let mut osd = osd();
+        osd.page = Page::Answer;
+        let part = "a".repeat(MAX_EVENT_BYTES / 2);
+        let command = CommandBody { text: Some(part.clone()), ..CommandBody::empty(CommandKind::Text) };
+        assert_eq!(osd.route(&command), Route::Handled);
+        assert_eq!(osd.route(&command), Route::Handled);
+        assert_eq!(osd.route(&command), Route::Refused("answer_too_long"));
+        assert_eq!(osd.finish(), Route::Finish(part.repeat(2)));
     }
 
     #[test]

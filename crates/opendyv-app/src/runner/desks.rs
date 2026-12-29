@@ -11,10 +11,10 @@ pub(super) const OSD_CONTEXT: &str = "A floating round K button is drawn on the 
     click K to switch to another display, since apps and dialogs may open there. Drag K away if it covers something. \
     A blue Focus label means the window with keyboard focus is on another display. Clicking it shows that display. \
     Clicking outside an open K panel only closes it. \
-    Recent history is limited. For multi-page research click K Notes next to K and save findings before leaving a page. \
+    Recent history is limited. K Notes next to K can keep findings and progress across pages and waits. \
     Type a short title on the first line, then details on separate lines. Check Done for completed steps and click Save. \
-    Use New note for another topic, Previous and Next to review. Review after waits and before answering; do not repeat \
-    completed steps. Notes are visible locally and sent to the caller, including drafts on timeout or idle. \
+    Use New note for another topic, Previous and Next to review. Notes are visible locally and sent to the caller, \
+    including drafts on timeout or idle. \
     Never record passwords, login codes or secrets. \
     When the task is done, or when you have a question or cannot continue, click K, choose Finish task, type \
     everything the caller needs and click Send. That ends the session.";

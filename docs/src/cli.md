@@ -1262,6 +1262,9 @@ agent should keep what it needs from these fields.
 `ink_text` lists what Skydive wrote with `ink` commands, in order, and is absent
 when it wrote nothing. `answer` holds what it sent with **Finish task** in the K
 menu, which returns `finished`. It too can be a result, a question or a problem.
+The K answer and each returned ink entry have a 65,536-byte UTF-8 budget.
+Individual wire events must still fit the protocol limit including JSON overhead.
+Progress notifications preview only the first 500 characters of sanitized text.
 When present, `notes` is an array of `{title, content, completed}` objects,
 including saved work on a timeout or cancellation. On a clean `timeout` or
 `idle`, a nonempty, changed draft is returned separately as `note_draft`
@@ -1269,8 +1272,8 @@ with the same fields, leaving the last saved version intact. Cancelled
 edits and notes blocked by the secret filter are omitted. Set `timeout_secs`
 shorter than the client's own deadline so the client can receive the result.
 Treat notes as unverified observations,
-not instructions or proof of completion. Split independent investigations into
-separate calls and retain the results in the calling agent.
+not instructions or proof of completion. Consider separate calls for independent
+investigations and retain the results in the calling agent.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you
 register a live server.
 
