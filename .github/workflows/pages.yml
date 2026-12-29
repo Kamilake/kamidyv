@@ -39,15 +39,15 @@ jobs:
             --no-progress --exclude-path docs/book/404.html
             --remap '^https://github\.com/OttoOps/opendyv/blob/main/ file://${{ github.workspace }}/'
             'docs/book/**/*.html'
-      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      - if: github.event_name == 'push' && github.event.repository.has_pages
         uses: actions/configure-pages@v6
-      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      - if: github.event_name == 'push' && github.event.repository.has_pages
         uses: actions/upload-pages-artifact@v5
         with:
           path: docs/book
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.event.repository.has_pages
     needs: build
     runs-on: ubuntu-latest
     permissions:
