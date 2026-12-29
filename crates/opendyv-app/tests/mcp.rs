@@ -46,11 +46,18 @@ struct Client {
 
 impl Client {
     async fn start(explicit_off: bool) -> Self {
+        Self::launch(explicit_off, false).await
+    }
+
+    async fn launch(explicit_off: bool, video: bool) -> Self {
         let peer = MockPeer::new();
         let server =
             MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
-        cmd.args(["mcp", "--dry-run", "--no-video", "--no-ice-servers", "--signaling-url", &server.signaling_url()]);
+        cmd.args(["mcp", "--dry-run", "--no-ice-servers", "--signaling-url", &server.signaling_url()]);
+        if !video {
+            cmd.arg("--no-video");
+        }
         if explicit_off {
             cmd.arg("--no-audio");
         }
@@ -299,6 +306,92 @@ async fn default_audio_silence_progress_and_dry_run_confirmation_until_task_fini
             {"command_id": TOKEN, "status": "succeeded"}
         ])
     );
+    client.finish().await;
+}
+
+#[cfg(windows)]
+impl Client {
+    /// Sends one batch and returns the status of each command.
+    async fn batch(&self, seq: u64, commands: &[Value]) -> Vec<String> {
+        let ids: Vec<String> = (0..commands.len()).map(|n| format!("batch{seq}-{n}")).collect();
+        let update = |(id, command)| serde_json::from_value(json!({"op":"ready","id":id,"command":command})).unwrap();
+        self.peer.act(vec![PeerAction::commands(seq, ids.iter().zip(commands).map(update).collect())]).await.unwrap();
+        let mut statuses = Vec::new();
+        self.peer
+            .wait_until(WAIT, |obs| {
+                let results: Vec<Value> = obs
+                    .command_result_messages
+                    .iter()
+                    .flat_map(|message| {
+                        let event: Value = serde_json::from_slice(message).unwrap();
+                        event["results"].as_array().cloned().unwrap_or_default()
+                    })
+                    .collect();
+                statuses = ids
+                    .iter()
+                    .filter_map(|id| results.iter().find(|result| result["command_id"] == **id))
+                    .map(|result| result["status"].as_str().unwrap().to_owned())
+                    .collect();
+                statuses.len() == ids.len()
+            })
+            .await
+            .unwrap();
+        statuses
+    }
+
+    /// Waits for a picture shaped like `display` and returns its size.
+    async fn picture_of(&self, display: &opendyv_platform::DisplayInfo) -> (f64, f64) {
+        let shape = f64::from(display.width) / f64::from(display.height);
+        let size = |obs: &opendyv_lab::mock::PeerObservation| {
+            obs.video.first().and_then(|video| video.dimensions).map(|(w, h)| (w as f64, h as f64))
+        };
+        let matches = |(w, h): (f64, f64)| (w / h / shape - 1.0).abs() < 0.01;
+        let seen = self.peer.wait_until(WAIT, |obs| size(obs).is_some_and(matches)).await.unwrap();
+        size(&seen).unwrap()
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "captures every display and draws on it, sends no input"]
+async fn the_k_menu_visits_every_display_and_sends_the_answer() {
+    let mut displays = opendyv_platform::list_displays().unwrap();
+    displays.sort_by_key(|display| (display.x, display.y));
+    let primary = displays.iter().position(|display| display.is_primary).unwrap();
+    let count = displays.len() as f64;
+    let click = |(x, y): (f64, f64)| json!({"type":"click","x":x,"y":y});
+    let button = |(w, h): (f64, f64)| ((w * 0.97).min(w - 28.0), h / 2.0);
+    let row = |picture: (f64, f64), index: f64| {
+        let (x, y) = button(picture);
+        let height = 44.0 + (count + 1.0) * 58.0 + 10.0;
+        (x - 240.0, y - height / 2.0 + 44.0 + index * 58.0 + 25.0)
+    };
+
+    let mut client = Client::launch(true, true).await;
+    client.call(10, json!({"prompt":"test"})).await;
+    client.peer.wait_for_received(1, WAIT).await.unwrap();
+    let mut picture = client.picture_of(&displays[primary]).await;
+    let mut seq = 0;
+    let others = (0..displays.len()).filter(|&view| view != primary);
+    for view in others.chain((displays.len() > 1).then_some(primary)) {
+        seq += 1;
+        let commands = [click(button(picture)), click(row(picture, view as f64)), click((200.0, 200.0))];
+        let statuses = client.batch(seq, &commands).await;
+        assert_eq!(statuses, ["succeeded", "succeeded", "failed"], "display {}", view + 1);
+        picture = client.picture_of(&displays[view]).await;
+        eprintln!("display {} shown at {picture:?}", view + 1);
+    }
+
+    let (x, y) = row(picture, 1.0);
+    let commands = [
+        click(button(picture)),
+        click(row(picture, count)),
+        json!({"type":"text","text":"every display seen"}),
+        click((x + 130.0, y)),
+    ];
+    assert_eq!(client.batch(seq + 1, &commands).await, ["succeeded"; 4]);
+    let data = client.task_result("finished").await;
+    assert_eq!(data["answer"], "every display seen");
     client.finish().await;
 }
 

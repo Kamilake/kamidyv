@@ -63,8 +63,9 @@ fn tools() -> Value {
         {"name":"skydive_task",
          "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
              new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
-             approvals and failures yourself. The outcome `replied` means Skydive wrote ink_text and stopped: read it to tell \
-             a result from a question or a problem. The local user can pause a task, which delays the result. Optional \
+             approvals and failures yourself. `answer` is what Skydive sent when it ended the task, and the outcome \
+             `replied` means it wrote ink_text and stopped instead: read either to tell a result from a question or a \
+             problem. On Windows, Skydive can switch between all displays. The local user can pause a task, which delays the result. Optional \
              privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
@@ -405,6 +406,8 @@ struct Summary {
     last_label: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ink_text: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
     executed_commands: usize,
     failed_commands: usize,
     safety_outcomes: Vec<SafetyOutcome>,
@@ -595,6 +598,12 @@ impl Summary {
             SessionEvent::TaskFinished { .. } => {
                 stop(tx, "finished");
                 "task finished".into()
+            }
+            SessionEvent::Answer(answer) => {
+                let message = format!("answer: {}", sanitize_diagnostic_text(&answer));
+                self.answer = Some(answer);
+                stop(tx, "finished");
+                message
             }
             SessionEvent::SessionClosed { reason, .. } => {
                 self.close_reason = reason;
@@ -1857,6 +1866,14 @@ mod tests {
             summary.event(SessionEvent::Status(format!("step {n}")), &stop);
         }
         assert_eq!((summary.steps.len(), summary.omitted_steps), (MAX_STEPS, 2));
+    }
+
+    #[test]
+    fn an_answer_finishes_the_task() {
+        let (tx, rx) = watch::channel(None);
+        let mut summary = Summary::default();
+        summary.event(SessionEvent::Answer("line 1\nline 2".into()), &tx);
+        assert_eq!((summary.answer.as_deref(), *rx.borrow()), (Some("line 1\nline 2"), Some("finished")));
     }
 
     #[test]

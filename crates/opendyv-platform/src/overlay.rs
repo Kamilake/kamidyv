@@ -355,6 +355,7 @@ struct Drawings {
     revision: u64,
     updated_at: Option<Instant>,
     items: VecDeque<OverlayDrawable>,
+    controls: Vec<OverlayDrawable>,
 }
 
 /// A note from opendyv itself that the desktop window shows in the top-right corner of the
@@ -448,6 +449,20 @@ impl OverlayState {
         }
     }
 
+    /// Replaces opendyv's own controls, drawn above the annotations and never cleared or erased with them.
+    pub fn set_controls(&self, controls: Vec<OverlayDrawable>) {
+        {
+            let mut drawings = self.drawings.lock().unwrap();
+            if drawings.controls == controls {
+                return;
+            }
+            drawings.controls = controls;
+            drawings.revision = drawings.revision.wrapping_add(1);
+            drawings.updated_at = Some(Instant::now());
+        }
+        self.notify();
+    }
+
     pub fn set_status_label(&self, label: Option<String>) {
         if let Ok(mut s) = self.status_label.lock() {
             *s = label;
@@ -485,7 +500,8 @@ impl OverlayState {
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn has_drawings(&self) -> bool {
-        !self.drawings.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty()
+        let drawings = self.drawings.lock().unwrap_or_else(|e| e.into_inner());
+        !drawings.items.is_empty() || !drawings.controls.is_empty()
     }
 
     pub fn snapshot(&self) -> Vec<OverlayDrawable> {
@@ -502,8 +518,10 @@ impl OverlayState {
         revision: u64,
     ) -> Option<(u64, Option<Instant>, Vec<OverlayDrawable>)> {
         let drawings = self.drawings.lock().unwrap();
-        (drawings.revision != revision)
-            .then(|| (drawings.revision, drawings.updated_at, drawings.items.iter().cloned().collect()))
+        (drawings.revision != revision).then(|| {
+            let shown = drawings.items.iter().chain(&drawings.controls).cloned().collect();
+            (drawings.revision, drawings.updated_at, shown)
+        })
     }
 
     /// Erases as if pixel coordinates addressed a 1280 x 720 picture.
@@ -651,6 +669,24 @@ mod tests {
         for (index, item) in items.iter().enumerate() {
             assert!(matches!(item, OverlayDrawable::Label { text, .. } if *text == (index + 1).to_string()));
         }
+    }
+
+    #[test]
+    fn controls_stay_above_drawings_and_survive_clearing() {
+        let state = OverlayState::new();
+        let control = OverlayDrawable::Label { id: None, at: point(5.0, 5.0), text: "K".into(), color: "white".into() };
+        state.set_controls(vec![control.clone()]);
+        let mut label = CommandBody::empty(CommandKind::Label);
+        label.text = Some("Example".into());
+        state.apply_command(&label);
+        let (_, _, shown) = state.snapshot_since_with_timestamp(0).unwrap();
+        assert_eq!((shown.len(), shown.last()), (2, Some(&control)));
+        state.apply_command(&CommandBody::empty(CommandKind::ClearAnnotations));
+        let (revision, _, shown) = state.snapshot_since_with_timestamp(0).unwrap();
+        assert_eq!(shown, std::slice::from_ref(&control));
+        assert!(state.has_drawings());
+        state.set_controls(vec![control]);
+        assert!(state.snapshot_since_with_timestamp(revision).is_none());
     }
 
     #[test]

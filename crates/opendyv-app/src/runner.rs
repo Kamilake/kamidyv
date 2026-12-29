@@ -1,6 +1,8 @@
 mod audio_summary;
+mod desks;
 pub(crate) mod ghost_control;
 mod ghost_home;
+mod osd;
 mod shutdown;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -115,6 +117,8 @@ pub struct RunOptions {
     /// Only `opendyv mcp` sets it: let the local user's Ctrl+C pause a live task.
     pub pause_keys: bool,
     pub pause: Option<watch::Receiver<bool>>,
+    /// Only `opendyv mcp` sets it: draw the K menu, which switches displays and sends the answer.
+    pub osd: bool,
 }
 
 impl RunOptions {
@@ -175,6 +179,8 @@ pub enum SessionEvent {
     TaskFinished {
         seq: u64,
     },
+    /// What Skydive sent with Finish task in the K menu.
+    Answer(String),
     SessionClosed {
         reason: Option<CloseReason>,
         message: Option<String>,
@@ -457,6 +463,29 @@ const RESUMED_PROMPT: &str = "I paused you and have now resumed. Commands you se
 pub(crate) const CURTAIN_RESUME: &str = "Curtain up. Enter /curtain locally after unlocking to resume.";
 
 impl EventLoopConfig {
+    /// Keeps line breaks and indentation; escape sequences and other control characters go.
+    /// It redacts before that, because a broken sequence can swallow the start of a secret, and
+    /// again after it, because a sequence can split one.
+    fn written(&self, text: &str, max_bytes: usize) -> String {
+        let text = self.redactor.redact(text);
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                if chars.next_if_eq(&'[').is_some() {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+            } else if !ch.is_control() || matches!(ch, '\n' | '\t') {
+                out.push(ch);
+            }
+        }
+        truncate_utf8(&self.redactor.redact(&out), max_bytes)
+    }
+
     fn emit(&self, event: SessionEvent) {
         let Some(observe) = &self.observe else { return };
         let safe = |text: &str| self.redactor.safe(text);
@@ -466,30 +495,9 @@ impl EventLoopConfig {
             SessionEvent::Safety { outcome, explanation } => {
                 SessionEvent::Safety { outcome, explanation: explanation.as_deref().map(diagnostic) }
             }
+            SessionEvent::Answer(text) => SessionEvent::Answer(self.written(&text, 8 * 1024)),
             SessionEvent::Action { seq, kind, non_default_click, text } => {
-                // The answer keeps its line breaks and indentation; escape sequences and other control characters go.
-                // It is redacted before that, because a broken sequence can swallow the start of a secret, and
-                // again after it, because a sequence can split one.
-                let written = |text: String| {
-                    let text = self.redactor.redact(&text);
-                    let mut out = String::with_capacity(text.len());
-                    let mut chars = text.chars().peekable();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x1b' {
-                            if chars.next_if_eq(&'[').is_some() {
-                                for next in chars.by_ref() {
-                                    if ('@'..='~').contains(&next) {
-                                        break;
-                                    }
-                                }
-                            }
-                        } else if !ch.is_control() || matches!(ch, '\n' | '\t') {
-                            out.push(ch);
-                        }
-                    }
-                    truncate_utf8(&self.redactor.redact(&out), 1024)
-                };
-                let text = text.map(written).filter(|text| !text.trim().is_empty());
+                let text = text.map(|text| self.written(&text, 1024)).filter(|text| !text.trim().is_empty());
                 SessionEvent::Action { seq, kind, non_default_click, text }
             }
             SessionEvent::CommandResult { seq, command_id, kind, ok, error, output } => SessionEvent::CommandResult {
@@ -820,6 +828,13 @@ trait CommandRunner: Sync {
     fn block_detail(&self) -> BlockDetail {
         BlockDetail::default()
     }
+    /// When the session last moved to another display. Commands received before then are stale.
+    fn view_changed_at(&self) -> Option<Instant> {
+        None
+    }
+    fn take_answer(&self) -> Option<String> {
+        None
+    }
     /// Releases held input each time the session's App Lens pauses, for as long as the session
     /// runs. A runner without a lens returns at once.
     fn follow_lens(&self) -> impl Future<Output = ()> {
@@ -880,6 +895,7 @@ trait ScreenCapturer {
 struct SessionCapture {
     video: H264ScreenCapturer,
     display: DisplayInfo,
+    requests: Option<std::sync::mpsc::Receiver<desks::ViewRequest>>,
 }
 
 impl SessionCapture {
@@ -921,7 +937,7 @@ impl SessionCapture {
         lens: Option<(SessionLens, Option<LensSource>, Arc<LensSlot>)>,
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
-        let mut capture = Self { video, display };
+        let mut capture = Self { video, display, requests: None };
         capture.video.set_privacy(Arc::clone(&privacy));
         let (overlay, desktop) = overlay;
         capture.video.set_annotations(overlay);
@@ -965,6 +981,12 @@ impl SessionCapture {
 
 impl ScreenCapturer for SessionCapture {
     fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+        if let Some(request) = self.requests.as_ref().and_then(|requests| requests.try_recv().ok())
+            && let Some(mut next) = request.run(cancel)
+        {
+            next.requests = self.requests.take();
+            *self = next;
+        }
         let frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
         Self::check_display(&self.display, self.video.display())?;
         Ok(frame)
@@ -5858,6 +5880,7 @@ where
                 let mut force_nack = false;
                 let mut terminal_executed = false;
                 let mut task_finish_seq = None;
+                let mut answer = None;
                 let mut handled = 0;
 
                 for (idx, item) in batch.updates.iter().enumerate() {
@@ -5871,7 +5894,8 @@ where
                     if busy.exit.is_some() {
                         break;
                     }
-                    batch_failed |= busy.resumed_at.is_some_and(|resumed| resumed > received_at);
+                    batch_failed |= busy.resumed_at.is_some_and(|resumed| resumed > received_at)
+                        || executor.view_changed_at().is_some_and(|changed| changed > received_at);
                     if idx > 0 {
                         pump_ready_media(busy.session, &mut video, busy.audio).await;
                     }
@@ -5902,9 +5926,9 @@ where
                     let command_seq = busy.stream.next_command_seq();
                     if !cancelled_confirm
                         && !bypasses_batch_suppression(&cmd.kind)
-                        && (batch_failed || confirm_aborted || task_finish_seq.is_some())
+                        && (batch_failed || confirm_aborted || task_finish_seq.is_some() || answer.is_some())
                     {
-                        let reason = if task_finish_seq.is_some() {
+                        let reason = if task_finish_seq.is_some() || answer.is_some() {
                             "skipped after task finish"
                         } else if batch_failed {
                             "skipped after earlier command failure"
@@ -5919,7 +5943,7 @@ where
                             timing: None,
                         };
                         config.command_result(command_seq, &cmd.kind, &skipped);
-                        if batch_failed || task_finish_seq.is_some() {
+                        if batch_failed || task_finish_seq.is_some() || answer.is_some() {
                             results.push(skipped);
                         }
                         continue;
@@ -6125,6 +6149,7 @@ where
                     }
                     res.timing = Some(timing);
                     config.command(command_seq, &cmd.kind, &res);
+                    answer = answer.or_else(|| executor.take_answer());
                     if cmd.kind == CommandKind::TaskFinish && res.ok {
                         task_finish_seq = Some(command_seq);
                     }
@@ -6178,6 +6203,10 @@ where
                     if busy.exit.is_none() {
                         pump_ready_media(busy.session, &mut video, busy.audio).await;
                     }
+                }
+                // The answer ends the session, so the results have to go out first.
+                if let Some(answer) = answer {
+                    config.emit(SessionEvent::Answer(answer));
                 }
                 if terminal_executed {
                     closed_remotely = true;
@@ -6722,11 +6751,17 @@ async fn run_on_desktop(
         Arc::new(move |state| report_screen_overlay(state, video, preview, observe.as_ref()))
     };
     let wanted = desktop_overlay_wanted(opts.desktop_overlay, privacy.lens());
-    let desktop_overlay = screen_overlay(on_desktop, wanted, &report, |lost| {
-        let window = DesktopOverlay::start(primary, Arc::clone(&overlay), lost)?;
-        let backend = window.backend();
-        Ok((window, backend))
-    });
+    let open_window: desks::OpenWindow = {
+        let overlay = Arc::clone(&overlay);
+        Arc::new(move |display| {
+            screen_overlay(on_desktop, wanted, &report, |lost| {
+                let window = DesktopOverlay::start(display, Arc::clone(&overlay), lost)?;
+                let backend = window.backend();
+                Ok((window, backend))
+            })
+        })
+    };
+    let desktop_overlay = open_window(primary);
     privacy.provider.set_desktop_overlay(desktop_overlay.as_ref().map(DesktopOverlay::link));
     let _update_notice = (desktop_overlay.is_some() && !opts.launcher)
         .then(|| crate::update::UpdateNotice::follow(Arc::clone(&overlay)));
@@ -6747,6 +6782,32 @@ async fn run_on_desktop(
         });
     }
 
+    let mut view_requests = None;
+    let mut switching = None;
+    if cfg!(windows) && opts.osd && on_desktop && !opts.no_video && privacy.lens().is_none() {
+        let mut displays = list_displays_detailed()?.displays;
+        displays.sort_by_key(|display| (display.x, display.y));
+        if let Some(view) = displays.iter().position(|d| opendyv_platform::same_session_display(primary, d)) {
+            let (requests, receiver) = std::sync::mpsc::channel();
+            view_requests = Some(receiver);
+            switching = Some(desks::Switching {
+                widths: displays.iter().map(|d| opts.capture_width(d.width, d.height, on_desktop)).collect(),
+                displays,
+                view,
+                config: config.clone(),
+                provider: Arc::clone(&privacy.provider),
+                fps,
+                open_window: Arc::clone(&open_window),
+                requests,
+            });
+        }
+    }
+    let context = match (switching.is_some(), context) {
+        (true, Some(text)) => Some(format!("{}\n\n{text}", desks::OSD_CONTEXT)),
+        (true, None) => Some(desks::OSD_CONTEXT.into()),
+        (false, context) => context,
+    };
+
     let mut peer = PeerConfig::default();
     if let Some(ice_servers) = opts.ice_servers {
         peer.ice_servers = ice_servers;
@@ -6766,11 +6827,17 @@ async fn run_on_desktop(
     let (frame_tx, mut frame_rx) = mpsc::channel(2);
     let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
     let provider = Arc::clone(&privacy.provider);
+    let executor = desks::Desks::new(executor, desktop_overlay, Arc::clone(&overlay), switching);
     let startup = connect_with_capture(
         opts.no_video,
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
-        move |cancel| SessionCapture::open(config, preview, annotations, provider, lens, max_width, fps, cancel),
+        move |cancel| {
+            let mut capture =
+                SessionCapture::open(config, preview, annotations, provider, lens, max_width, fps, cancel)?;
+            capture.requests = view_requests;
+            Ok(capture)
+        },
         async |shutdown| {
             SkydiveSession::connect_cancellable(creds, cfg, shutdown)
                 .await
@@ -6902,12 +6969,13 @@ async fn run_on_desktop(
     }
     let observe = loop_config.observe.clone();
     let mut input_failed = false;
+    let ghost_executor = executor.active();
     let shutdown = async {
         if let Some((control, target)) = control {
             tokio::select! {
                 biased;
                 () = shutdown => {},
-                result = control.serve(&executor, target, opts.dry_run, &privacy.provider, fps) => {
+                result = control.serve(&ghost_executor, target, opts.dry_run, &privacy.provider, fps) => {
                     input_failed = result.is_err();
                 }
             }

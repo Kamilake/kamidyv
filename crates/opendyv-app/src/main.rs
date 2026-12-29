@@ -369,6 +369,7 @@ impl From<McpArgs> for RunOptions {
         options.audio_source = if args.audio { AudioSource::Microphone } else { args.audio_source };
         options.idle_finish = args.idle_finish.map(|secs| std::time::Duration::from_secs(secs.into()));
         options.context_file = args.context_file;
+        options.osd = true;
         options.privacy.cli = args.privacy.cli_privacy();
         options.privacy.lens = args.lens.choice();
         options
@@ -411,6 +412,7 @@ impl SessionFlags {
             context_file: None,
             pause_keys: false,
             pause: None,
+            osd: false,
         }
     }
 }

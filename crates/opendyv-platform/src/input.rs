@@ -1224,6 +1224,15 @@ fn log_refusal(cmd: &CommandBody, result: &Result<Option<String>, PlatformError>
     true
 }
 
+/// Skydive starts a drag with no points, then sends moves and a release.
+fn drag_press(cmd: &CommandBody) -> Option<CommandBody> {
+    let pointless = cmd.from.is_none() && cmd.to.is_none() && cmd.x.is_none() && cmd.y.is_none();
+    (cmd.kind == CommandKind::Drag && pointless).then(|| CommandBody {
+        button: Some(cmd.button.clone().unwrap_or_else(|| "left".into())),
+        ..CommandBody::empty(CommandKind::Hold)
+    })
+}
+
 fn is_input_command(kind: &CommandKind) -> bool {
     matches!(
         kind,
@@ -1708,6 +1717,8 @@ impl DesktopCommandExecutor {
         approvals: &[InputApproval],
     ) -> InputOutcome {
         let started = Instant::now();
+        let press = drag_press(cmd);
+        let cmd = press.as_ref().unwrap_or(cmd);
         let is_input = is_input_command(&cmd.kind);
         let claim = consent::Claim::take(command_id, approvals);
         if is_input
@@ -3806,6 +3817,32 @@ mod tests {
         ]);
 
         assert_eq!(state.lock().unwrap().events, expected);
+    }
+
+    #[tokio::test]
+    async fn drag_without_points_holds_the_button_until_release() {
+        for button in [None, Some("left")] {
+            let (exec, state, _) = mock_executor(false);
+            let mut drag = CommandBody::empty(CommandKind::Drag);
+            drag.button = button.map(Into::into);
+            for (id, cmd) in [
+                ("start", parse_dsl_line("move 10,20").unwrap()),
+                ("press", drag),
+                ("move", parse_dsl_line("move 40,60").unwrap()),
+                ("release", CommandBody::empty(CommandKind::Release)),
+            ] {
+                assert!(exec.execute(id, &cmd).await.ok, "{id}");
+            }
+            assert_eq!(
+                state.lock().unwrap().events,
+                [
+                    DriverEvent::Move { x: 110, y: 70, coord: Coordinate::Abs },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Press },
+                    DriverEvent::Move { x: 140, y: 110, coord: Coordinate::Abs },
+                    DriverEvent::Button { button: Button::Left, direction: Direction::Release },
+                ]
+            );
+        }
     }
 
     #[tokio::test]

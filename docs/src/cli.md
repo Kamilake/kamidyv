@@ -1177,6 +1177,17 @@ timeout. There's no separate STOP window. Send
 `notifications/cancelled` with the tool call's request ID to interrupt a
 task. Closing stdin stops the session and exits the server after cleanup.
 
+On Windows, a task on your own desktop draws a floating K button on the display
+Skydive sees, both on your screen and in the video. Skydive clicks it to switch
+to another display or to send its answer with **Finish task**, and drags it away
+when it covers something. Your own clicks pass through it. Skydive can view and
+control every connected display this way, one at a time. While the window with
+the keyboard focus is on a display Skydive isn't viewing, a label beside the
+button names its executable and display, and clicking it goes there. The label
+says only "a window" while privacy rules track windows. The button is off with
+`--no-video` or an App Lens. Commands sent before a switch are cancelled, and
+input waits until a picture of the new display has been sent.
+
 Text that Skydive writes with `ink` also ends the task. Once Skydive has been
 quiet for 1.5 seconds after writing, the task returns `replied`. More text
 restarts the timer, and any other action except `wait` and `sleep`
@@ -1211,7 +1222,8 @@ first 32 confirmations approved for you, and `pauses` counts your pauses. Empty
 fields are left out. Skydive forgets everything between tasks, so the calling
 agent should keep what it needs from these fields.
 `ink_text` lists what Skydive wrote with `ink` commands, in order, and is absent
-when it wrote nothing.
+when it wrote nothing. `answer` holds what it sent with **Finish task** in the K
+menu, which returns `finished`. It too can be a result, a question or a problem.
 See the [MCP trust boundary](security.md#mcp-trust-boundary) before you
 register a live server.
 

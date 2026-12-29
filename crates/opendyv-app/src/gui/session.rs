@@ -92,6 +92,7 @@ impl View {
             | SessionEvent::Action { .. }
             | SessionEvent::CommandResult { .. }
             | SessionEvent::TaskFinished { .. }
+            | SessionEvent::Answer(_)
             | SessionEvent::Ended { .. } => return,
             SessionEvent::Log(line) => line,
             SessionEvent::Error(message) => {

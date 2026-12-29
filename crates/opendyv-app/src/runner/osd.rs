@@ -1,0 +1,445 @@
+//! The floating K button and its menu, which Skydive operates by clicking what it sees.
+
+use opendyv_platform::overlay::{OverlayDrawable, OverlayStyle};
+use opendyv_platform::{DisplayInfo, PictureSize};
+use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
+
+const RADIUS: f64 = 28.0;
+const MENU_WIDTH: f64 = 400.0;
+const HEADER: f64 = 44.0;
+const ROW: f64 = 50.0;
+const ROW_STEP: f64 = 58.0;
+const MARGIN: f64 = 10.0;
+const DRAG_SLOP: f64 = 5.0;
+const MAX_ANSWER_BYTES: usize = 8 * 1024;
+const SHOWN_ANSWER_CHARS: usize = 32;
+const SHOWN_APP_CHARS: usize = 24;
+
+type Point = (f64, f64);
+
+#[derive(Clone, Copy)]
+struct Area {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Area {
+    fn contains(self, (x, y): Point) -> bool {
+        (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Page {
+    Closed,
+    Main,
+    Answer,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Route {
+    /// Not for the menu: run the command on the desktop.
+    Desktop,
+    Handled,
+    Refused(&'static str),
+    Switch(usize),
+    Finish(String),
+}
+
+pub(super) struct Osd {
+    labels: Vec<String>,
+    /// Button centers as fractions of each display's picture.
+    buttons: Vec<Point>,
+    view: usize,
+    picture: Option<Point>,
+    page: Page,
+    answer: String,
+    pointer: Option<Point>,
+    /// The real pointer is still on the display shown before the switch.
+    pointer_left_behind: bool,
+    pressed: Option<Point>,
+    dragged: bool,
+    /// The display and app that have the keyboard focus.
+    focus: Option<(usize, String)>,
+}
+
+impl Osd {
+    pub(super) fn new(displays: &[DisplayInfo], view: usize) -> Self {
+        let labels = displays
+            .iter()
+            .enumerate()
+            .map(|(index, display)| {
+                let primary = if display.is_primary { ", primary" } else { "" };
+                format!("Display {} ({}x{}{primary})", index + 1, display.width, display.height)
+            })
+            .collect();
+        Self {
+            labels,
+            buttons: vec![(0.97, 0.5); displays.len()],
+            view,
+            picture: None,
+            page: Page::Closed,
+            answer: String::new(),
+            pointer: None,
+            pointer_left_behind: false,
+            pressed: None,
+            dragged: false,
+            focus: None,
+        }
+    }
+
+    pub(super) fn set_focus(&mut self, focus: Option<(usize, String)>) {
+        self.focus = focus;
+    }
+
+    /// The hint beside the button while the keyboard focus is on a display Skydive does not see.
+    fn hint(&self, picture: Point) -> Option<(Area, usize, String)> {
+        let (view, app) = self.focus.as_ref().filter(|(view, _)| *view != self.view && self.page == Page::Closed)?;
+        let app: String = app.chars().filter(|c| !c.is_control()).take(SHOWN_APP_CHARS).collect();
+        let text = format!("Focus: {app} on Display {}", view + 1);
+        let w = 28.0 + text.chars().map(|c| if c.is_ascii() { 11.0 } else { 20.0 }).sum::<f64>();
+        let (x, y) = self.button(picture);
+        let gap = RADIUS + 12.0;
+        let left = x - gap - w;
+        let x = if left >= MARGIN { left } else { x + gap };
+        Some((Area { x, y: y - ROW / 2.0, w, h: ROW }, *view, text))
+    }
+
+    pub(super) fn set_picture(&mut self, picture: PictureSize) {
+        self.picture = Some((f64::from(picture.width), f64::from(picture.height)));
+    }
+
+    pub(super) fn show(&mut self, view: usize) {
+        self.view = view;
+        self.page = Page::Closed;
+        self.pointer = None;
+        self.pointer_left_behind = true;
+        self.pressed = None;
+        self.dragged = false;
+    }
+
+    fn button(&self, (w, h): Point) -> Point {
+        let (x, y) = self.buttons[self.view];
+        ((x * w).clamp(RADIUS, (w - RADIUS).max(RADIUS)), (y * h).clamp(RADIUS, (h - RADIUS).max(RADIUS)))
+    }
+
+    fn on_button(&self, picture: Point, (x, y): Point) -> bool {
+        let (bx, by) = self.button(picture);
+        (x - bx).hypot(y - by) <= RADIUS
+    }
+
+    fn menu(&self, picture: Point) -> Area {
+        let (bx, by) = self.button(picture);
+        let h = HEADER + (self.labels.len() + 1) as f64 * ROW_STEP + MARGIN;
+        let gap = RADIUS + 12.0;
+        let left = bx - gap - MENU_WIDTH;
+        let x = if left >= MARGIN { left } else { bx + gap };
+        let y = (by - h / 2.0).clamp(MARGIN, (picture.1 - h - MARGIN).max(MARGIN));
+        Area { x, y, w: MENU_WIDTH, h }
+    }
+
+    fn row(&self, picture: Point, index: usize) -> Area {
+        let menu = self.menu(picture);
+        Area { x: menu.x + MARGIN, y: menu.y + HEADER + index as f64 * ROW_STEP, w: menu.w - 2.0 * MARGIN, h: ROW }
+    }
+
+    fn back(&self, picture: Point) -> Area {
+        Area { w: 120.0, ..self.row(picture, 1) }
+    }
+
+    fn send(&self, picture: Point) -> Area {
+        let row = self.row(picture, 1);
+        Area { x: row.x + row.w - 120.0, w: 120.0, ..row }
+    }
+
+    fn hit(&self, picture: Point, at: Point) -> bool {
+        self.on_button(picture, at)
+            || (self.page != Page::Closed && self.menu(picture).contains(at))
+            || self.hint(picture).is_some_and(|(area, ..)| area.contains(at))
+    }
+
+    fn click(&mut self, picture: Point, at: Point) -> Route {
+        if self.on_button(picture, at) {
+            self.page = if self.page == Page::Closed { Page::Main } else { Page::Closed };
+        } else if let Some((_, view, _)) = self.hint(picture).filter(|(area, ..)| area.contains(at)) {
+            return Route::Switch(view);
+        } else if self.page == Page::Closed || !self.menu(picture).contains(at) {
+            self.page = Page::Closed;
+            return Route::Desktop;
+        } else if self.page == Page::Main {
+            let displays = self.labels.len();
+            match (0..=displays).find(|&row| self.row(picture, row).contains(at)) {
+                Some(row) if row == displays => self.page = Page::Answer,
+                Some(row) if row == self.view => self.page = Page::Closed,
+                Some(row) => return Route::Switch(row),
+                None => {}
+            }
+        } else if self.send(picture).contains(at) {
+            return self.finish();
+        } else if self.back(picture).contains(at) {
+            self.page = Page::Main;
+        }
+        Route::Handled
+    }
+
+    fn finish(&mut self) -> Route {
+        if self.answer.trim().is_empty() {
+            return Route::Refused("empty_answer");
+        }
+        self.page = Page::Closed;
+        Route::Finish(std::mem::take(&mut self.answer).trim().to_owned())
+    }
+
+    fn shift_button(&mut self, picture: Point, from: Point, to: Point) {
+        let (x, y) = self.button(picture);
+        self.buttons[self.view] = ((x + to.0 - from.0) / picture.0, (y + to.1 - from.1) / picture.1);
+        self.page = Page::Closed;
+    }
+
+    fn point((w, h): Point, x: f64, y: f64) -> Point {
+        if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) { (x * w, y * h) } else { (x, y) }
+    }
+
+    fn target(&self, picture: Point, cmd: &CommandBody) -> Option<Point> {
+        match (cmd.x, cmd.y) {
+            (Some(x), Some(y)) if cmd.relative == Some(true) => self.pointer.map(|(px, py)| (px + x, py + y)),
+            (Some(x), Some(y)) => Some(Self::point(picture, x, y)),
+            _ => self.pointer,
+        }
+    }
+
+    pub(super) fn route(&mut self, cmd: &CommandBody) -> Route {
+        let Some(picture) = self.picture else { return Route::Desktop };
+        let absolute = cmd.relative != Some(true) && cmd.x.is_some() && cmd.y.is_some();
+        match cmd.kind {
+            CommandKind::Move | CommandKind::Click | CommandKind::Scroll | CommandKind::Hold | CommandKind::Drag
+                if self.pointer_left_behind
+                    && !(absolute || cmd.from.is_some())
+                    && (cmd.kind != CommandKind::Hold || cmd.button.is_some()) =>
+            {
+                Route::Refused("view_changed")
+            }
+            CommandKind::Move => {
+                self.pointer = self.target(picture, cmd);
+                self.pointer_left_behind &= !absolute;
+                if let (Some(from), Some(to)) = (self.pressed, self.pointer) {
+                    self.shift_button(picture, from, to);
+                    self.pressed = Some(to);
+                    self.dragged |= (to.0 - from.0).hypot(to.1 - from.1) >= DRAG_SLOP;
+                }
+                Route::Desktop
+            }
+            CommandKind::Click => {
+                self.pointer = self.target(picture, cmd);
+                let Some(at) = self.pointer else { return Route::Desktop };
+                let route = self.click(picture, at);
+                // Only a click that reaches the desktop brings the real pointer along.
+                self.pointer_left_behind &= route != Route::Desktop;
+                route
+            }
+            CommandKind::Drag => {
+                let from = cmd.from.map(|at| Self::point(picture, at.x, at.y)).or(self.pointer);
+                let to = cmd.to.map(|at| Self::point(picture, at.x, at.y));
+                let to = to.or_else(|| cmd.x.and_then(|_| self.target(picture, cmd)));
+                let Some(from) = from.filter(|&from| self.hit(picture, from)) else {
+                    self.pointer = to.or(self.pointer);
+                    self.pointer_left_behind = false;
+                    return Route::Desktop;
+                };
+                match to {
+                    Some(to) if self.on_button(picture, from) => self.shift_button(picture, from, to),
+                    None if self.on_button(picture, from) => self.pressed = Some(from),
+                    _ => {}
+                }
+                Route::Handled
+            }
+            CommandKind::Hold if cmd.button.is_some() => {
+                let Some(at) = self.pointer.filter(|&at| self.hit(picture, at)) else { return Route::Desktop };
+                self.pressed = self.on_button(picture, at).then_some(at);
+                Route::Handled
+            }
+            CommandKind::Release => match self.pressed.take() {
+                Some(at) if !std::mem::take(&mut self.dragged) => self.click(picture, at),
+                _ => Route::Desktop,
+            },
+            CommandKind::Scroll if self.pointer.is_some_and(|at| self.hit(picture, at)) => Route::Handled,
+            CommandKind::Text if self.page == Page::Answer => {
+                let text = cmd.text.as_deref().unwrap_or_default();
+                if self.answer.len() + text.len() > MAX_ANSWER_BYTES {
+                    return Route::Refused("answer_too_long");
+                }
+                self.answer.push_str(text);
+                Route::Handled
+            }
+            CommandKind::Press if self.page == Page::Answer => {
+                let key = cmd.key.as_deref().or(cmd.character.as_deref()).unwrap_or_default();
+                match key.to_ascii_lowercase().as_str() {
+                    "enter" | "return" => return self.finish(),
+                    "backspace" => drop(self.answer.pop()),
+                    "escape" | "esc" => self.page = Page::Main,
+                    _ => return Route::Refused("unsupported_key"),
+                }
+                Route::Handled
+            }
+            CommandKind::Hotkey if self.page == Page::Answer => Route::Refused("unsupported_key"),
+            _ => Route::Desktop,
+        }
+    }
+
+    pub(super) fn draw(&self) -> Vec<OverlayDrawable> {
+        let Some(picture) = self.picture else { return Vec::new() };
+        let mut art = Vec::new();
+        if self.page != Page::Closed {
+            self.draw_menu(picture, &mut art);
+        }
+        if let Some((area, _, label)) = self.hint(picture) {
+            fill(&mut art, area, "#1d4ed8");
+            text(&mut art, area.x + 14.0, area.y + 13.0, label);
+        }
+        let (x, y) = self.button(picture);
+        art.push(OverlayDrawable::Circle {
+            id: None,
+            center: CommandPoint { x, y },
+            radius: RADIUS - 2.0,
+            style: OverlayStyle { stroke: Some("white".into()), fill: Some("#7c3aed".into()), width: 3.0 },
+        });
+        text(&mut art, x - 6.0, y - 12.0, "K".into());
+        art
+    }
+
+    fn draw_menu(&self, picture: Point, art: &mut Vec<OverlayDrawable>) {
+        let menu = self.menu(picture);
+        fill(art, menu, "#0f172a");
+        let title = if self.page == Page::Main { "kamidyv" } else { "Type your answer, then click Send" };
+        text(art, menu.x + 14.0, menu.y + 10.0, title.into());
+        let mut row = |area: Area, color: &str, label: String| {
+            fill(art, area, color);
+            text(art, area.x + 14.0, area.y + 13.0, label);
+        };
+        if self.page == Page::Main {
+            for (index, label) in self.labels.iter().enumerate() {
+                let (color, viewing) = if index == self.view { ("#15803d", " - viewing") } else { ("#334155", "") };
+                let focused = self.focus.as_ref().is_some_and(|(view, _)| *view == index && index != self.view);
+                let focus = if focused { " - focus" } else { "" };
+                row(self.row(picture, index), color, format!("{label}{viewing}{focus}"));
+            }
+            row(self.row(picture, self.labels.len()), "#1d4ed8", "Finish task".into());
+        } else {
+            let skip = self.answer.chars().count().saturating_sub(SHOWN_ANSWER_CHARS);
+            let tail: String = self.answer.chars().skip(skip).map(|c| if c == '\n' { ' ' } else { c }).collect();
+            row(self.row(picture, 0), "#000000", format!("{tail}|"));
+            row(self.back(picture), "#334155", "Back".into());
+            row(self.send(picture), "#1d4ed8", "Send".into());
+        }
+    }
+}
+
+fn fill(art: &mut Vec<OverlayDrawable>, area: Area, color: &str) {
+    art.push(OverlayDrawable::Rect {
+        id: None,
+        origin: CommandPoint { x: area.x, y: area.y },
+        normalized_origin: false,
+        width: area.w,
+        height: area.h,
+        style: OverlayStyle { stroke: None, fill: Some(color.into()), width: 1.0 },
+    });
+}
+
+fn text(art: &mut Vec<OverlayDrawable>, x: f64, y: f64, text: String) {
+    art.push(OverlayDrawable::Label { id: None, at: CommandPoint { x, y }, text, color: "white".into() });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PICTURE: Point = (1920.0, 1080.0);
+
+    fn osd() -> Osd {
+        let display = |id, width, height| DisplayInfo {
+            id,
+            name: format!("DISPLAY{id}"),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_factor: 1.0,
+            is_primary: id == 2,
+        };
+        let mut osd = Osd::new(&[display(1, 1080, 1920), display(2, 1920, 1080), display(3, 1920, 1080)], 1);
+        osd.set_picture(PictureSize { width: 1920, height: 1080 });
+        osd
+    }
+
+    fn at(kind: CommandKind, (x, y): Point) -> CommandBody {
+        CommandBody { x: Some(x), y: Some(y), ..CommandBody::empty(kind) }
+    }
+
+    fn middle(area: Area) -> Point {
+        (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    }
+
+    fn click(osd: &mut Osd, point: Point) -> Route {
+        assert_eq!(osd.route(&at(CommandKind::Move, point)), Route::Desktop);
+        osd.route(&CommandBody::empty(CommandKind::Click))
+    }
+
+    #[test]
+    fn the_menu_switches_displays() {
+        let mut osd = osd();
+        assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Desktop);
+        let button = osd.button(PICTURE);
+        assert_eq!(click(&mut osd, button), Route::Handled);
+        let row = middle(osd.row(PICTURE, 2));
+        assert_eq!(click(&mut osd, row), Route::Switch(2));
+        osd.show(2);
+        assert_eq!(osd.route(&CommandBody::empty(CommandKind::Click)), Route::Refused("view_changed"));
+        assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Desktop);
+    }
+
+    #[test]
+    fn the_hint_names_focus_on_an_unseen_display_and_leads_there() {
+        let mut osd = osd();
+        osd.set_focus(Some((1, "code.exe".into())));
+        assert!(osd.hint(PICTURE).is_none());
+        osd.set_focus(Some((2, "firefox.exe".into())));
+        let (area, _, text) = osd.hint(PICTURE).unwrap();
+        assert_eq!(text, "Focus: firefox.exe on Display 3");
+        assert_eq!(click(&mut osd, middle(area)), Route::Switch(2));
+        osd.show(2);
+        assert!(osd.hint(PICTURE).is_none());
+    }
+
+    #[test]
+    fn the_answer_page_takes_typing_and_finishes() {
+        let mut osd = osd();
+        let text = CommandBody { text: Some("4827".into()), ..CommandBody::empty(CommandKind::Text) };
+        assert_eq!(osd.route(&text), Route::Desktop);
+        let button = osd.button(PICTURE);
+        click(&mut osd, button);
+        let finish = middle(osd.row(PICTURE, 3));
+        click(&mut osd, finish);
+        let send = middle(osd.send(PICTURE));
+        assert_eq!(click(&mut osd, send), Route::Refused("empty_answer"));
+        assert_eq!(osd.route(&text), Route::Handled);
+        assert_eq!(click(&mut osd, send), Route::Finish("4827".into()));
+        assert_eq!(osd.route(&text), Route::Desktop);
+    }
+
+    #[test]
+    fn a_press_moves_and_release_drag_the_button_without_opening_the_menu() {
+        let mut osd = osd();
+        let button = osd.button(PICTURE);
+        osd.route(&at(CommandKind::Move, button));
+        assert_eq!(osd.route(&CommandBody::empty(CommandKind::Drag)), Route::Handled);
+        for point in [(1500.0, 600.0), (1000.0, 800.0)] {
+            osd.route(&at(CommandKind::Move, point));
+        }
+        assert_eq!(osd.route(&CommandBody::empty(CommandKind::Release)), Route::Desktop);
+        let (x, y) = osd.button(PICTURE);
+        assert!((x - 1000.0).abs() < 0.01 && (y - 800.0).abs() < 0.01);
+        assert_eq!(osd.page, Page::Closed);
+    }
+}
