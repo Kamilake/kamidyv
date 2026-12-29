@@ -531,12 +531,36 @@ mod tests {
     }
 
     #[test]
+    fn note_pattern_filter_follows_policy_at_input_display_and_export() {
+        use opendyv_platform::{PolicyEdit, PolicyOrigin, PrivacyPolicy, PrivacyProfile, Shield};
+
+        let mut osd = osd();
+        let policy = PrivacyPolicyHandle::new(PrivacyProfile::Default, PrivacyPolicy::default()).unwrap();
+        osd.set_note_filter(TokenRedactor::default(), policy.clone());
+        osd.page = Page::Notes;
+        let text = CommandBody {
+            text: Some("Schema\nprimary_key = id\nBearer bonds".into()),
+            ..CommandBody::empty(CommandKind::Text)
+        };
+        assert_eq!(osd.route(&text), Route::Handled);
+        let save = middle(notes::control(osd.menu(PICTURE), 5));
+        assert_eq!(click(&mut osd, save), Route::Handled);
+        assert_eq!(osd.task_notes().notes.len(), 1);
+        policy.update(PolicyEdit::SetShield(Shield::RedactSecretPatterns, true), PolicyOrigin::Session).unwrap();
+        assert!(osd.task_notes().notes.is_empty());
+        osd.page = Page::Notes;
+        assert!(
+            osd.draw().iter().any(|item| matches!(item, OverlayDrawable::Label { text, .. } if text == "[redacted]"))
+        );
+        assert_eq!(osd.route(&text), Route::Refused("sensitive_note"));
+    }
+
+    #[test]
     fn long_notes_scroll_back_from_the_end_and_reject_secrets() {
         let mut osd = osd();
         osd.page = Page::Notes;
         osd.notes.redactor = TokenRedactor::new(Some("test-secret".into()));
         let write = |value: &str| CommandBody { text: Some(value.into()), ..CommandBody::empty(CommandKind::Text) };
-        assert_eq!(osd.route(&write("PASSWORD=example")), Route::Refused("sensitive_note"));
         assert_eq!(osd.route(&write("test-")), Route::Handled);
         assert_eq!(osd.route(&write("secret")), Route::Refused("sensitive_note"));
         assert_eq!(osd.route(&write(&"x".repeat(8192))), Route::Refused("note_too_long"));

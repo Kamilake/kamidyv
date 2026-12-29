@@ -158,12 +158,10 @@ impl Desks {
         loop {
             let reader = Arc::clone(&tracker);
             let Ok(reading) = tokio::task::spawn_blocking(move || reader.query()).await else { return };
-            // Window rules may hide an app, so its name stays out of the hint while any apply.
-            let private = switching.provider.needs_windows(Instant::now());
             let focus = reading.ok().and_then(|query| {
                 let window = query.windows.into_iter().find(|window| window.is_focused)?;
                 let view = switching.displays.iter().position(|display| Some(display.id) == window.display)?;
-                let app = window.executable.filter(|_| !private).unwrap_or_else(|| "a window".into());
+                let app = switching.provider.focus_label(&switching.displays[view], &window, switching.fps);
                 Some((view, app))
             });
             if let Some(osd) = &mut self.shared.state().osd {

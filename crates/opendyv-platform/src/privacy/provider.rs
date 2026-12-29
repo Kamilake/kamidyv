@@ -20,8 +20,8 @@ use crate::input::BlockReason;
 use crate::lens::{Lens, LensPause, LensSlot, LensTarget};
 use crate::overlay::OverlayLink;
 use crate::window_tracking::{
-    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowRect, WindowSnapshot,
-    WindowSourceUnavailable,
+    BracketError, CaptureSpan, KnownWindows, ProtectedSet, ResolveContext, WindowId, WindowInfo, WindowRect,
+    WindowSnapshot, WindowSourceUnavailable,
 };
 
 const MOVING_CAPTION: &str = "[PROTECTED WINDOW MOVING]";
@@ -487,6 +487,28 @@ impl PrivacyMaskProvider {
         self.resolve_for_check(display, fps).map(|_| ())
     }
 
+    pub fn focus_label(&self, display: &DisplayInfo, window: &WindowInfo, fps: u32) -> String {
+        let visible = || {
+            if !window.is_focused || !window.is_shown() || window.display != Some(display.id) {
+                return None;
+            }
+            let bounds = window.bounds.intersection(&WindowRect::from(display))?;
+            let state = self.resolve_for_check(display, fps).ok()?;
+            if state.tracking {
+                let focused = state.snapshot.as_ref()?.focused().ok()??;
+                if focused != window
+                    || state.set.window(window.id).is_some()
+                    || state.set.pending().contains(&window.id)
+                {
+                    return None;
+                }
+            }
+            Self::check_resolved_target(state, bounds, false).ok()?;
+            window.executable.clone()
+        };
+        visible().unwrap_or_else(|| "a window".into())
+    }
+
     /// Checks whether `rect` on `display` (in desktop coordinates) can be observed or targeted under
     /// the active privacy policy, failing closed if the screen is blocked, `rect` meets any
     /// protected window, region, guard, accessibility redaction, or last-frame mask, or `rect`
@@ -501,7 +523,11 @@ impl PrivacyMaskProvider {
         check_focus: bool,
         fps: u32,
     ) -> Result<(), BlockReason> {
-        let TargetCheckState { set, snapshot, tracking, frame, now, limit } = self.resolve_for_check(display, fps)?;
+        Self::check_resolved_target(self.resolve_for_check(display, fps)?, rect, check_focus)
+    }
+
+    fn check_resolved_target(state: TargetCheckState, rect: WindowRect, check_focus: bool) -> Result<(), BlockReason> {
+        let TargetCheckState { set, snapshot, tracking, frame, now, limit } = state;
         if rect.is_empty() {
             return Err(BlockReason::MaskedRegion);
         }
@@ -1281,6 +1307,43 @@ mod tests {
             popups_known: true,
         });
         publisher
+    }
+
+    #[test]
+    fn focus_label_checks_the_focused_window_not_unrelated_rules() {
+        let disp = display();
+        let mut focused = window(1, "org.example.Orders", WindowRect::new(disp.x, disp.y, 300, 400), true, 0);
+        focused.display = Some(disp.id);
+        focused.executable = Some("orders.exe".into());
+        let policy = PrivacyPolicy {
+            app_rules: vec![AppRule {
+                enabled: true,
+                id: "deny-vault".into(),
+                label: "Vault".into(),
+                mode: RuleMode::Deny,
+                matcher: AppMatch { app_id: Some("org.example.Vault".into()), ..AppMatch::default() },
+                scope: RuleScope::Persistent,
+            }],
+            ..Default::default()
+        };
+        let handle = PrivacyPolicyHandle::new(PrivacyProfile::Default, policy).unwrap();
+        let publisher = snapshot_with(vec![focused.clone()]);
+        let provider = PrivacyMaskProvider::new(handle.clone()).with_windows(publisher.clone());
+        assert_eq!(provider.focus_label(&disp, &focused, 4), "orders.exe");
+        let mut denied = focused.clone();
+        denied.app_id = Some("org.example.Vault".into());
+        publisher.publish_query(WindowQuery {
+            taken_at: Instant::now(),
+            capability: WindowTrackingCapability::Full,
+            windows: vec![denied.clone()],
+            shown_workspaces: vec![],
+            focus_known: true,
+            popups_known: true,
+        });
+        assert_eq!(provider.focus_label(&disp, &denied, 4), "a window");
+        assert_eq!(provider.focus_label(&disp, &focused, 4), "a window");
+        publisher.publish_failure(Instant::now(), "unavailable");
+        assert_eq!(provider.focus_label(&disp, &focused, 4), "a window");
     }
 
     #[test]

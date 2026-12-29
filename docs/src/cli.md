@@ -1192,7 +1192,8 @@ when it covers something. Your own clicks pass through it. Skydive can view and
 control every connected display this way, one at a time. While the window with
 the keyboard focus is on a display Skydive isn't viewing, a label beside the
 button names its executable and display, and clicking it goes there. The label
-says only "a window" while privacy rules track windows. The button is off with
+says only "a window" if the focused window is protected or its visibility
+cannot be verified. The button is off with
 `--no-video` or an App Lens. Commands sent before a switch are cancelled, and
 input waits until a picture of the new display has been sent. Late commands
 with a video timestamp from before the switch are skipped too. Skydive's first
@@ -1211,12 +1212,15 @@ title; the remaining lines are the content. **New note**, **Previous** and
 **Next** switch entries after saving or cancelling edits. Typing appends,
 Enter adds a line, Ctrl+A selects all for replacement, and scrolling reviews
 long entries. The limit is 16 notes of 8 KiB each. Saving does not end a task.
+Alt+Tab, Ctrl+Tab, their Shift variants and Ctrl+L can leave the editor without
+losing the draft. They still pass through the normal desktop input checks.
 
 Notes are held in memory and not written to disk by the server. Their text
 is sent to Skydive in video and returned entries may be retained by the
 calling client. Never use notes for secrets. The editor
-refuses known session credentials and matches of built-in or configured
-secret patterns; this cannot detect every sensitive value.
+always refuses known session credentials. Built-in and custom secret patterns
+apply to notes only when the secret-pattern shield is active. That shield is
+not available for Windows screen capture; do not rely on automatic detection.
 
 Text that Skydive writes with `ink` also ends the task. Once Skydive has been
 quiet for 1.5 seconds after writing, the task returns `replied`. More text

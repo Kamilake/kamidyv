@@ -45,9 +45,12 @@ pub(super) fn control(area: Area, index: usize) -> Area {
 
 impl Notebook {
     fn sensitive(&self, text: &str) -> bool {
-        let patterns =
-            self.policy.as_ref().map(|policy| policy.load().policy().secret_patterns.clone()).unwrap_or_default();
-        patterns.contains_secret(text) || self.redactor.written(text, MAX_BYTES) != text
+        self.redactor.written(text, MAX_BYTES) != text
+            || self.policy.as_ref().is_some_and(|policy| {
+                let state = policy.load();
+                let policy = state.policy();
+                policy.shields.redact_secret_patterns && policy.secret_patterns.contains_secret(text)
+            })
     }
 
     pub(super) fn snapshot(&self) -> TaskNotes {
