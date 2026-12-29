@@ -242,6 +242,8 @@ impl AudioSource {
 
 #[derive(Debug, clap::Args)]
 struct McpArgs {
+    #[arg(long, help = "Send every captured frame instead of adapting to desktop activity")]
+    fixed_fps: bool,
     #[arg(long, conflicts_with = "no_audio", help = "Alias for --audio-source microphone")]
     audio: bool,
     #[arg(long, value_enum, conflicts_with_all = ["audio", "no_audio"], default_value_t = AudioSource::Silence)]
@@ -369,6 +371,7 @@ impl From<McpArgs> for RunOptions {
         options.audio_source = if args.audio { AudioSource::Microphone } else { args.audio_source };
         options.idle_finish = args.idle_finish.map(|secs| std::time::Duration::from_secs(secs.into()));
         options.context_file = args.context_file;
+        options.adaptive_fps = !args.fixed_fps;
         options.mirror_prompt = true;
         options.osd = true;
         options.privacy.cli = args.privacy.cli_privacy();
@@ -397,6 +400,7 @@ impl SessionFlags {
             model: self.model,
             reasoning_effort: Some(self.reasoning.into()),
             fps: self.fps,
+            adaptive_fps: false,
             max_width: self.max_width,
             dry_run: self.dry_run,
             no_video: self.no_video,

@@ -1398,6 +1398,9 @@ mod tests {
     #[test]
     fn registration_controls_media_and_live_input() {
         let defaults = options(&[]);
+        assert!(defaults.adaptive_fps);
+        let fixed = options(&["--fixed-fps", "--fps", "6"]);
+        assert!(!fixed.adaptive_fps && fixed.fps == 6);
         assert!(!defaults.no_audio && !defaults.dry_run && !defaults.no_video && defaults.ghost.is_none());
         assert_eq!(defaults.audio_source, crate::AudioSource::Silence);
         let private = options(&["--ghost", "--ghost-size", "960x640", "--launch", "editor file"]);

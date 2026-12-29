@@ -654,6 +654,26 @@ fn video_controls_cover_masked_desktop_pixels_but_not_the_curtain() {
 }
 
 #[test]
+fn adaptive_capture_never_delays_curtain_transitions() {
+    let source = (320, 180);
+    let provider = provider(PrivacyPolicy::default());
+    let desktop = with_blocks(source, &[(32, 32, 128, 128)]);
+    let mut capturer = masked(source, 320, vec![desktop; 4], &provider);
+    let mut state = crate::capture::AdaptiveFps::default();
+    for curtain in [false, true, true, false] {
+        if curtain != provider.policy().load().curtain_active() {
+            provider.policy().update(PolicyEdit::SetCurtain(curtain), PolicyOrigin::Session).unwrap();
+        }
+        let frame = capturer.capture_sample(None, Some((&mut state, false))).unwrap().unwrap();
+        assert!(is_idr(&frame));
+        assert_eq!(magenta_pixels(&decode(&mut Decoder::new().unwrap(), &frame)) == 0, curtain);
+        if !curtain {
+            provider.health().record_keyframe_written(frame.protect_epoch);
+        }
+    }
+}
+
+#[test]
 fn curtain_blacks_out_the_stream_and_lifts_with_a_fresh_idr() {
     let source = (1280, 720);
     let blocks = blocks(source);

@@ -430,7 +430,12 @@ fn installer(
     if let Some(step) = progress {
         let track = offset(Area { x: 340.0, y: 430.0, w: 600.0, h: 24.0 });
         art.fill(track, "#334155");
-        art.fill(Area { w: (step + 1) as f64 * 60.0, ..track }, "#16a34a");
+        let bar = if trial.pulse {
+            Area { x: track.x + step as f64 * 60.0, w: 60.0, ..track }
+        } else {
+            Area { w: (step + 1) as f64 * 60.0, ..track }
+        };
+        art.fill(bar, "#16a34a");
     }
     if trial.osd {
         if desk.page != Page::Closed {
@@ -475,10 +480,61 @@ enum Delivery {
     Context,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pacing {
+    Fixed,
+    Dedup,
+    Adaptive,
+}
+
+#[derive(Default)]
+struct WaitVideo {
+    last_sent: Duration,
+    last_change: Duration,
+    last_step: usize,
+    sent: usize,
+    skipped: usize,
+}
+
+impl WaitVideo {
+    fn sample(&mut self, pacing: Pacing, wait: Duration, step: usize) -> Option<Duration> {
+        let gap = wait - self.last_sent;
+        let idle = wait - self.last_change;
+        let changed = step != self.last_step;
+        let send = match pacing {
+            Pacing::Fixed => true,
+            Pacing::Dedup => changed || gap >= Duration::from_secs(2),
+            Pacing::Adaptive => {
+                let interval = if wait < Duration::from_secs(1) {
+                    FRAME
+                } else if idle < Duration::from_secs(2) {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
+                (changed && idle >= Duration::from_secs(1)) || gap >= interval
+            }
+        };
+        if changed {
+            self.last_change = wait;
+            self.last_step = step;
+        }
+        if !send {
+            self.skipped += 1;
+            return None;
+        }
+        self.sent += 1;
+        self.last_sent = wait;
+        Some(gap)
+    }
+}
+
 #[derive(Debug)]
 struct WaitTrial {
     size: Point,
     moving: bool,
+    pulse: bool,
+    pacing: Pacing,
     nudge: Option<Duration>,
     period: Duration,
     launch: bool,
@@ -493,6 +549,8 @@ impl Default for WaitTrial {
         Self {
             size: (1280.0, 720.0),
             moving: false,
+            pulse: false,
+            pacing: Pacing::Fixed,
             nudge: None,
             period: FRAME,
             launch: false,
@@ -519,8 +577,9 @@ async fn wait_trial(
     let loading = installer("Preparing... Please wait.", false, trial, None, &desk)?;
     let initial = installer(if trial.export { "Export" } else { "Install" }, true, trial, None, &desk)?;
     let waiting = if trial.export { "Exporting... Please wait." } else { "Installing... Please wait." };
-    let busy = (0..if moving { 10 } else { 1 })
-        .map(|step| installer(waiting, false, trial, moving.then_some(step), &desk))
+    let animated = moving || trial.pulse;
+    let busy = (0..if animated { 10 } else { 1 })
+        .map(|step| installer(waiting, false, trial, animated.then_some(step), &desk))
         .collect::<Result<Vec<_>>>()?;
     let operation = if trial.export { "Export" } else { "Installation" };
     let label = format!("{operation} complete. Receipt: {receipt}");
@@ -534,6 +593,7 @@ async fn wait_trial(
     let mut first_reply = None;
     let mut nudged = false;
     let mut frames = 1;
+    let mut video = WaitVideo::default();
     session.push_video_frame(frame.annex_b.clone(), period).await?;
     if trial.delivery != Delivery::Context {
         session.send_text(prompt).await?;
@@ -557,6 +617,7 @@ async fn wait_trial(
                 }
             }
             _ = tick.tick() => {
+                let mut duration = period;
                 if preparing && origin.elapsed() >= Duration::from_secs(10) {
                     preparing = false;
                     frame = &initial;
@@ -570,12 +631,25 @@ async fn wait_trial(
                         if first_reply.is_none() {
                             deadline = Instant::now() + nudge.unwrap_or(Duration::from_secs(20));
                         }
-                        println!("{:6.2}s complete wait={wait:.2?} prior_frames={frames}", elapsed());
+                        if trial.pacing != Pacing::Fixed {
+                            duration = wait - video.last_sent;
+                        }
+                        println!("{:6.2}s complete wait={wait:.2?} prior_frames={frames} wait_frames={} skipped={} overshoot={:.2?}",
+                            elapsed(), video.sent + 1, video.skipped, wait - delay);
                     } else {
-                        frame = &busy[(wait.as_nanos() * busy.len() as u128 / delay.as_nanos()) as usize];
+                        let step = if trial.pulse {
+                            (wait.as_nanos() / period.as_nanos() % busy.len() as u128) as usize
+                        } else {
+                            (wait.as_nanos() * busy.len() as u128 / delay.as_nanos()) as usize
+                        };
+                        let Some(gap) = video.sample(trial.pacing, wait, step) else { continue };
+                        if trial.pacing != Pacing::Fixed {
+                            duration = gap;
+                        }
+                        frame = &busy[step];
                     }
                 }
-                session.push_video_frame(frame.annex_b.clone(), period).await?;
+                session.push_video_frame(frame.annex_b.clone(), duration).await?;
                 frames += 1;
             }
             event = session.next_event() => match event {
@@ -754,14 +828,24 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--dump", dir] => dump(Path::new(dir)),
-        ["--live", "--notes", mode @ ("off" | "on" | "hidden")] => notes::run(mode).await,
+        ["--live", "--notes", mode @ ("off" | "on" | "hidden")] => notes::run(mode, Pacing::Fixed).await,
+        ["--live", "--notes", "off", "--adaptive"] => notes::run("off", Pacing::Adaptive).await,
+        ["--live", "--notes", "off", "--dedup"] => notes::run("off", Pacing::Dedup).await,
         ["--live", "--wait", args @ ..] => {
             let mut trial = WaitTrial::default();
             let mut delays = Vec::new();
             for arg in args {
                 match *arg {
-                    "--wide" => trial.size = DISPLAYS[1],
+                    "--wide" | "--4k" => {
+                        ensure!(trial.size == WaitTrial::default().size, "choose one screen size");
+                        trial.size = if *arg == "--wide" { DISPLAYS[1] } else { (2720.0, 1530.0) };
+                    }
                     "--progress" => trial.moving = true,
+                    "--pulse" => trial.pulse = true,
+                    "--dedup" | "--adaptive" => {
+                        ensure!(trial.pacing == Pacing::Fixed, "choose one pacing mode");
+                        trial.pacing = if *arg == "--dedup" { Pacing::Dedup } else { Pacing::Adaptive };
+                    }
                     "--launch" => trial.launch = true,
                     "--prelude" => trial.prelude = true,
                     "--context" | "--context-only" => {
@@ -779,6 +863,8 @@ async fn main() -> Result<()> {
                 }
             }
             ensure!(!delays.is_empty(), "provide at least one delay");
+            ensure!(!trial.pulse || !trial.moving, "choose one animation");
+            ensure!(trial.pacing == Pacing::Fixed || trial.period == FRAME, "variable pacing needs 4 fps sampling");
             ensure!(!trial.osd || !trial.launch, "--osd requires the original window");
             ensure!(delays.iter().all(|secs| *secs <= LIMIT.as_secs()), "delay exceeds {LIMIT:?}");
             let creds = resolve_credentials().await?;
@@ -835,8 +921,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: osd_probe --dump DIR | --live [--cover | --portrait | --notes off|on|hidden | \
-             --wait [--export] [--wide] [--progress] [--launch] [--half-rate] [--prelude] [--osd] [--context | --context-only] \
+            "usage: osd_probe --dump DIR | --live [--cover | --portrait | --notes off [--dedup | --adaptive] | --notes on|hidden | \
+             --wait [--export] [--wide | --4k] [--progress | --pulse] [--launch] [--half-rate | --dedup | --adaptive] \
+             [--prelude] [--osd] [--context | --context-only] \
              [--on-complete | --nudge] SECONDS ...]"
         ),
     }
@@ -848,6 +935,27 @@ mod tests {
 
     fn center(area: Area) -> Point {
         (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    }
+
+    #[test]
+    fn wait_pacing_limits_repeats_and_progress_but_wakes_on_change() {
+        let count = |pacing, moving| {
+            let mut video = WaitVideo::default();
+            for tick in 1..80 {
+                let step = if moving { tick as usize % 10 } else { 0 };
+                video.sample(pacing, FRAME * tick, step);
+            }
+            assert_eq!(video.sent + video.skipped, 79);
+            video.sent + 1
+        };
+        assert_eq!(count(Pacing::Fixed, false), 80);
+        assert_eq!(count(Pacing::Dedup, false), 10);
+        assert_eq!(count(Pacing::Dedup, true), 80);
+        assert_eq!(count(Pacing::Adaptive, false), 8);
+        assert_eq!(count(Pacing::Adaptive, true), 23);
+        let mut video = WaitVideo::default();
+        assert_eq!(video.sample(Pacing::Adaptive, FRAME * 12, 0), None);
+        assert_eq!(video.sample(Pacing::Adaptive, FRAME * 13, 1), Some(FRAME * 13));
     }
 
     #[test]

@@ -20,6 +20,15 @@ use crate::privacy::{
 };
 use crate::window_tracking::{CaptureSpan, WindowRect};
 
+mod pacing;
+
+#[derive(Default)]
+pub struct AdaptiveFps {
+    pacing: pacing::Pacing,
+    overlays: (Option<u64>, Option<u64>),
+    failure: Option<Unavailable>,
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod screencopy;
 #[cfg(target_os = "linux")]
@@ -775,6 +784,14 @@ impl H264ScreenCapturer {
         &mut self,
         cancel: Option<&AtomicBool>,
     ) -> Result<EncodedVideoFrame, PlatformError> {
+        self.capture_sample(cancel, None)?.ok_or_else(|| PlatformError::Capture("missing fixed-rate frame".into()))
+    }
+
+    pub fn capture_sample(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+        adaptive: Option<(&mut AdaptiveFps, bool)>,
+    ) -> Result<Option<EncodedVideoFrame>, PlatformError> {
         self.follow_lens((self.source_width, self.source_height));
         if let Some(stage) = &mut self.privacy {
             stage.before_capture(&self.display, self.fps);
@@ -931,6 +948,9 @@ impl H264ScreenCapturer {
             self.request_keyframe();
         }
 
+        let failure = self.privacy.as_ref().and_then(MaskStage::fail_closed);
+        let protection_changed =
+            adaptive.is_some() && self.privacy.as_ref().is_some_and(|stage| stage.mask_changed(decision.epoch));
         let observe_preview = self.preview.as_ref().is_some_and(GhostPreview::is_observed);
         let paint_annotations = !desktop && self.annotations.as_mut().is_some_and(Annotations::has_drawables);
         let mut scaled;
@@ -1012,6 +1032,31 @@ impl H264ScreenCapturer {
             (None, _) => return Err(PlatformError::Capture("privacy mask plan has no mask stage".into())),
         };
 
+        let mut duration = Duration::from_secs_f64(1.0 / f64::from(self.fps));
+        if let Some((state, interactive)) = adaptive {
+            let overlays = (
+                self.annotations.as_ref().map(Annotations::revision),
+                self.video_controls.as_ref().map(Annotations::revision),
+            );
+            let force = self.frames_since_reinit == 0 || protection_changed || state.failure != failure;
+            let Some(gap) = state.pacing.sample(
+                rgba_slice,
+                self.target_width,
+                captured_at,
+                interactive || overlays != state.overlays,
+                force,
+            ) else {
+                return Ok(None);
+            };
+            state.overlays = overlays;
+            state.failure = failure;
+            if !gap.is_zero() {
+                duration = gap;
+            }
+            if gap >= Duration::from_secs(2) {
+                self.encoder.force_intra_frame();
+            }
+        }
         self.yuv_buf.read_rgba8(RgbaSliceU8::new(rgba_slice, (self.target_width, self.target_height)));
 
         // Frame 0 after encoder creation/reinit naturally initializes the encoder as an IDR with
@@ -1051,16 +1096,16 @@ impl H264ScreenCapturer {
         self.frame_index += 1;
         self.frames_since_reinit += 1;
 
-        Ok(EncodedVideoFrame {
+        Ok(Some(EncodedVideoFrame {
             annex_b: Bytes::from(bytes),
             width: self.target_width as u32,
             height: self.target_height as u32,
             is_keyframe,
             captured_at,
-            duration: Duration::from_secs_f64(1.0 / f64::from(self.fps)),
+            duration,
             protect_epoch: decision.epoch,
-            fail_closed: self.privacy.as_ref().and_then(MaskStage::fail_closed),
-        })
+            fail_closed: failure,
+        }))
     }
 }
 

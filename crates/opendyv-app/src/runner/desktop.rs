@@ -26,12 +26,12 @@ pub(super) struct DesktopCapture {
 }
 
 impl ScreenCapturer for DesktopCapture {
-    fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+    fn sample(&mut self, cancel: &AtomicBool) -> Result<Option<EncodedVideoFrame>, PlatformError> {
         capture_when_active(self.desktop_wait.as_ref(), cancel, |resumed| {
             if resumed {
                 self.capture.video.request_keyframe();
             }
-            self.capture.frame(cancel)
+            self.capture.sample(cancel)
         })
     }
 

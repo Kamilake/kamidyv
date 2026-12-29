@@ -182,6 +182,37 @@ async fn the_probe_is_masked_and_a_written_keyframe_ends_forced_idrs() {
 }
 
 #[tokio::test]
+async fn adaptive_worker_keeps_sampling_idle_video_and_wakes_on_input() {
+    let overlay = Arc::new(OverlayState::new());
+    let desks = desks::Desks::new(dry_run_executor(overlay.clone()), None, overlay, None);
+    let activity = desks.activity.clone();
+    let (sender, mut frames) = mpsc::channel(4);
+    let (worker, ready) = CaptureHandle::spawn(Duration::from_millis(100), sender, move |_| {
+        let mut capture = start(masking(&PrivacyPolicyHandle::default()), 50);
+        capture.adaptive = Some((AdaptiveFps::default(), activity));
+        Ok(capture)
+    })
+    .unwrap();
+    ready.await.unwrap();
+    worker.start();
+    let first = frames.recv().await.unwrap();
+    assert!(first.is_keyframe);
+    let sleep = parse_dsl_line("sleep 1").unwrap();
+    desks.execute_cancellable("wait", &sleep, None).await;
+    assert!(!desks.activity.load(Ordering::Acquire));
+    while let Ok(frame) = tokio::time::timeout(Duration::from_millis(450), frames.recv()).await {
+        assert!(frame.unwrap().captured_at.duration_since(first.captured_at) < Duration::from_secs(1));
+    }
+    let click = parse_dsl_line("click 100,100").unwrap();
+    desks.execute_confirmable("click", &click, None, &[]).await;
+    let resumed = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+    assert!(resumed.duration >= Duration::from_millis(400));
+    worker.stop_and_join().await.unwrap();
+    assert!(frames.is_closed());
+    desks.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_session_without_privacy_rules_encodes_and_sends_as_before() {
     const FRAMES: usize = 6;
     let cancel = AtomicBool::new(false);
@@ -365,8 +396,8 @@ fn the_window_refresh_reads_twice_per_frame_and_never_spins() {
 struct Stamped(VecDeque<Option<Unavailable>>);
 
 impl ScreenCapturer for Stamped {
-    fn frame(&mut self, _: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
-        Ok(EncodedVideoFrame { fail_closed: self.0.pop_front().flatten(), ..numbered_frame(1) })
+    fn sample(&mut self, _: &AtomicBool) -> Result<Option<EncodedVideoFrame>, PlatformError> {
+        Ok(Some(EncodedVideoFrame { fail_closed: self.0.pop_front().flatten(), ..numbered_frame(1) }))
     }
 
     fn stop(&mut self) {}
@@ -393,8 +424,8 @@ async fn a_full_channel_never_drops_a_change_of_fail_closed_state() {
 struct Keyed(VecDeque<bool>);
 
 impl ScreenCapturer for Keyed {
-    fn frame(&mut self, _: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
-        Ok(EncodedVideoFrame { is_keyframe: self.0.pop_front().unwrap_or(false), ..numbered_frame(1) })
+    fn sample(&mut self, _: &AtomicBool) -> Result<Option<EncodedVideoFrame>, PlatformError> {
+        Ok(Some(EncodedVideoFrame { is_keyframe: self.0.pop_front().unwrap_or(false), ..numbered_frame(1) }))
     }
 
     fn stop(&mut self) {}

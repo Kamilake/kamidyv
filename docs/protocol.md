@@ -225,6 +225,73 @@ experimental. MCP now uses both channels: it appends the complete prompt to
 the combined context fits in 32,768 UTF-8 bytes. Otherwise it keeps the
 existing context unchanged. Either way it sends the original text event once.
 
+### Pacing a synthetic video wait
+
+On 2026-12-29, `osd_probe` varied only the video pacing during the wait
+after a click. It sampled the synthetic scene at a target 4 fps, using the
+same pre-encoded keyframes at each rate. The first waiting picture and the
+completion picture always bypassed throttling. `wait_frames` includes the
+first but not the completion picture. Outside the wait, video stayed at
+the normal rate. No follow-up message was sent.
+
+- `--dedup` sends changed scenes and refreshes an unchanged scene after 2 s.
+- `--adaptive` targets 4 fps for the first second, then 1 fps during motion
+  and one refresh per 5 s after 2 s without change. A change after at least
+  1 s of stillness wakes the stream on the next sample.
+- `--pulse` moves a small progress indicator every 250 ms. The probe knows
+  the animation step, not the amount of pixel change on a real desktop.
+
+The export trials used the 4K display preset (2720x1530 **encoded**, not
+native 3840x2160). The first six sent the task as text only. The last two
+also supplied the task in context and used the synthetic K menu. Reply time
+starts at the completion tick, not at the click.
+
+| Scene | Wait | Pacing | Wait frames | Skipped | First reply | Reply time |
+| --- | ---: | --- | ---: | ---: | --- | ---: |
+| Still | 30 s | Fixed | 115 | 0 | Asked for task | 14.50 s |
+| Still | 30 s | Dedup | 15 | 100 | MATCH | 0.51 s |
+| Still | 30 s | Adaptive | 10 | 105 | MATCH | 0.66 s |
+| Pulse | 30 s | Dedup | 115 | 0 | Asked for task | 16.56 s |
+| Pulse | 30 s | Adaptive | 31 | 84 | MATCH | 0.60 s |
+| Still | 120 s | Adaptive | 26 | 433 | MATCH | 0.74 s |
+| Pulse, K + context | 60 s | Fixed | 230 | 0 | MATCH | 1.51 s |
+| Pulse, K + context | 60 s | Adaptive | 60 | 170 | MATCH | 1.23 s |
+
+The last trial also repeated the correct reply. Completion ticks occurred
+0.10 to 0.27 s after the nominal wait. In a separate 3136x1312 report task
+with the task in both channels and notes off, six numbers appeared only on
+the first page. After a 30 s wait, all three sessions returned those numbers
+and the new audit number in order. Fixed pacing (115 waiting frames) reopened
+the first page once; dedup (15) and adaptive (9) did not reopen it.
+
+Each row is **one** live session. Revisiting a page does not prove forgetting.
+Sent frames are not a measurement of model tokens, and this does not establish
+a context duration. Variable modes pass the elapsed gap as sample duration;
+the experiment does not isolate transport timing from frame count. These
+options only affect the probe. Desktop `mcp` uses a separate pixel-based
+policy before H.264 encoding, after privacy processing and compositing.
+It requires no knowledge of the progress indicator or completion time.
+The local `four_k_preset_tracks` test selected 19 of 120 synthetic samples
+at 2720x1530 with a rotating indicator, a clock-like change and a blinking
+caret. It selected the first sample with a six-pixel check mark. This is
+a deterministic frame selection test, not another live recall trial.
+Use `mcp --fixed-fps` for a fixed-rate comparison.
+
+Reproduce with the signed-in account (one session per delay):
+
+```sh
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export 30
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export --dedup 30
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export --adaptive 30 120
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export --pulse --dedup 30
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export --pulse --adaptive 30
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export --osd --context --pulse 60
+cargo run -p opendyv-app --example osd_probe -- --live --wait --4k --export --osd --context --pulse --adaptive 60
+cargo run -p opendyv-app --example osd_probe -- --live --notes off
+cargo run -p opendyv-app --example osd_probe -- --live --notes off --dedup
+cargo run -p opendyv-app --example osd_probe -- --live --notes off --adaptive
+```
+
 ## 4. DataChannel JSON Events (`SkydiveAppEvent`)
 
 ### Server -> Client

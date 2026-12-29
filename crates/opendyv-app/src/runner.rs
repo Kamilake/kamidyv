@@ -27,6 +27,7 @@ use opendyv_auth::{
     AuthError, BackendClient, BackendHttpDiagnostic, Credentials, EngineDiscovery, resolve_credentials,
     sanitize_diagnostic_text, validate_discovered_signaling_url,
 };
+use opendyv_platform::capture::AdaptiveFps;
 use opendyv_platform::{
     AppPolicyMode, AudioCaptureDiagnostics, AudioCaptureStream, AudioPlaybackSink, AudioPlaybackSinkSnapshot,
     BlockDetail, BlockReason, ConfirmationRequest, DesktopCommandExecutor, DesktopOverlay, DisplayDiscovery,
@@ -114,6 +115,7 @@ pub struct RunOptions {
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub fps: u32,
+    pub adaptive_fps: bool,
     pub max_width: Option<u32>,
     pub dry_run: bool,
     pub no_video: bool,
@@ -919,13 +921,14 @@ impl CommandRunner for DesktopCommandExecutor {
 }
 
 trait ScreenCapturer {
-    fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError>;
+    fn sample(&mut self, cancel: &AtomicBool) -> Result<Option<EncodedVideoFrame>, PlatformError>;
     fn stop(&mut self);
 }
 
 struct SessionCapture {
     video: H264ScreenCapturer,
     display: DisplayInfo,
+    adaptive: Option<(AdaptiveFps, Arc<AtomicBool>)>,
     requests: Option<std::sync::mpsc::Receiver<desks::ViewRequest>>,
 }
 
@@ -968,7 +971,7 @@ impl SessionCapture {
         lens: Option<(SessionLens, Option<LensSource>, Arc<LensSlot>)>,
         cancel: &AtomicBool,
     ) -> Result<Self, PlatformError> {
-        let mut capture = Self { video, display, requests: None };
+        let mut capture = Self { video, display, adaptive: None, requests: None };
         capture.video.set_privacy(Arc::clone(&privacy));
         let (overlay, desktop) = overlay;
         capture.video.set_annotations(overlay);
@@ -1002,6 +1005,12 @@ impl SessionCapture {
         Ok(capture)
     }
 
+    fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+        let frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
+        Self::check_display(&self.display, self.video.display())?;
+        Ok(frame)
+    }
+
     fn check_display(expected: &DisplayInfo, actual: &DisplayInfo) -> Result<(), PlatformError> {
         if !opendyv_platform::same_session_display(expected, actual) {
             return Err(PlatformError::Capture("display layout changed, restart the session".into()));
@@ -1011,14 +1020,17 @@ impl SessionCapture {
 }
 
 impl ScreenCapturer for SessionCapture {
-    fn frame(&mut self, cancel: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+    fn sample(&mut self, cancel: &AtomicBool) -> Result<Option<EncodedVideoFrame>, PlatformError> {
         if let Some(request) = self.requests.as_ref().and_then(|requests| requests.try_recv().ok())
             && let Some(mut next) = request.run(cancel)
         {
             next.requests = self.requests.take();
+            next.adaptive = self.adaptive.take().map(|(_, activity)| (AdaptiveFps::default(), activity));
             *self = next;
         }
-        let frame = self.video.capture_and_encode_cancellable(Some(cancel))?;
+        let Some((state, activity)) = &mut self.adaptive else { return self.frame(cancel).map(Some) };
+        let active = activity.swap(false, Ordering::AcqRel);
+        let frame = self.video.capture_sample(Some(cancel), Some((state, active)))?;
         Self::check_display(&self.display, self.video.display())?;
         Ok(frame)
     }
@@ -1064,12 +1076,13 @@ impl CaptureHandle {
                     let mut sent_fail_closed = None;
                     while !flag.load(Ordering::Acquire) {
                         let tick = Instant::now();
-                        let frame = held.take().map_or_else(|| capture.frame(&flag), Ok);
+                        let frame = held.take().map_or_else(|| capture.sample(&flag), |frame| Ok(Some(frame)));
                         if flag.load(Ordering::Acquire) {
                             break;
                         }
                         match frame {
-                            Ok(frame) => {
+                            Ok(None) => {}
+                            Ok(Some(frame)) => {
                                 let fail_closed = frame.fail_closed;
                                 match frame_tx.try_send(frame) {
                                     Ok(()) => sent_fail_closed = fail_closed,
@@ -6901,6 +6914,7 @@ async fn run_on_desktop(
     let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
     let provider = Arc::clone(&privacy.provider);
     let executor = desks::Desks::new(executor, desktop_overlay, Arc::clone(&overlay), switching);
+    let activity = (opts.adaptive_fps && on_desktop).then(|| Arc::clone(&executor.activity));
     let video_controls = executor.video_controls();
     let startup = connect_with_capture(
         opts.no_video,
@@ -6924,6 +6938,7 @@ async fn run_on_desktop(
             let mut capture =
                 SessionCapture::open(config, preview, annotations, provider, lens, max_width, fps, cancel)?;
             capture.requests = view_requests;
+            capture.adaptive = activity.map(|activity| (AdaptiveFps::default(), activity));
             if let Some(controls) = video_controls {
                 capture.video.set_video_controls(controls);
             }
@@ -7801,11 +7816,11 @@ pub(crate) mod tests {
     }
 
     impl ScreenCapturer for ProbeCapture {
-        fn frame(&mut self, _: &AtomicBool) -> Result<EncodedVideoFrame, PlatformError> {
+        fn sample(&mut self, _: &AtomicBool) -> Result<Option<EncodedVideoFrame>, PlatformError> {
             if self.fail {
                 return Err(PlatformError::Capture("portal closed".into()));
             }
-            Ok(gray_keyframe())
+            Ok(Some(gray_keyframe()))
         }
 
         fn stop(&mut self) {

@@ -1083,6 +1083,25 @@ playback entirely. These three flags are mutually exclusive. The caller
 cannot change the source in a tool request.
 `--dry-run` alone still shares your screen.
 
+For desktop video, `mcp` samples at the `--fps` target (default 4) but
+adapts how often it encodes and sends a picture. `--fixed-fps` restores
+the previous behavior, for example `opendyv mcp --fixed-fps --fps 4`.
+This server setting does not change the resolution, input coordinates,
+privacy checks, audio or idle timers. Ghost sessions and `run` keep fixed
+pacing.
+
+After masking and drawing controls, capture compares 16x16 pixel tiles.
+Newly changing pixels wake the stream on the next sample. Startup and
+pointer or keyboard commands keep the full capture rate for a second.
+Repeated motion across more than 1% of tiles (at least five) targets one
+picture per second. A mostly still screen, including small repetitive
+changes such as a blinking caret, refreshes at least every five seconds
+subject to capture and transport delays. When repeated motion stops, a
+pending final change can also trigger a refresh after 1 to 1.5 seconds.
+Short changes at already moving pixels can be missed; use `--fixed-fps`
+for animation or time-sensitive visual tasks. Display switches, required
+keyframes and mask changes bypass suppression.
+
 Pass `--idle-finish <SECS>` (a positive integer, off by default, `mcp`
 only) to end a task once Skydive has gone quiet. Details follow the tool list.
 

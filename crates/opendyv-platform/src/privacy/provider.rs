@@ -1147,6 +1147,14 @@ impl MaskStage {
         Ok(&self.curtain)
     }
 
+    pub(crate) fn mask_changed(&self, epoch: u64) -> bool {
+        self.published.as_deref().is_none_or(|last| {
+            (last.revision, last.protect_epoch, last.lens_revision, last.area)
+                != (self.revision, epoch, self.lens_revision, self.area)
+                || last.mask != self.current
+        })
+    }
+
     pub(crate) fn commit(&mut self, epoch: u64) {
         let encoded = self.previous.get_or_insert_with(EncodedMask::default);
         mem::swap(encoded, &mut self.current);

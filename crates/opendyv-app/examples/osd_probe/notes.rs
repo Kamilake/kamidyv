@@ -101,7 +101,12 @@ fn matches_in_order(text: &str, numbers: &[String]) -> bool {
     text.split(|ch: char| !ch.is_ascii_digit()).filter(|part| !part.is_empty()).eq(numbers.iter().map(String::as_str))
 }
 
-async fn observe_notes(session: &mut SkydiveSession, mut trial: Trial, numbers: &[String; 7]) -> Result<()> {
+async fn observe_notes(
+    session: &mut SkydiveSession,
+    mut trial: Trial,
+    numbers: &[String; 7],
+    pacing: Pacing,
+) -> Result<()> {
     let mut desk = Desk::new(String::new(), false);
     let mut frame = trial.render(numbers)?;
     session.push_video_frame(frame.annex_b.clone(), FRAME).await?;
@@ -114,17 +119,31 @@ async fn observe_notes(session: &mut SkydiveSession, mut trial: Trial, numbers: 
     let mut actions = 0;
     let mut first_reply = None;
     let mut ready = None;
+    let mut video = WaitVideo::default();
     loop {
         tokio::select! {
             _ = sleep_until(deadline) => break,
             _ = tick.tick() => {
-                if !trial.done && trial.audit.is_some_and(|start| start.elapsed() >= WAIT) {
-                    trial.done = true;
-                    frame = trial.render(numbers)?;
-                    ready = Some(origin.elapsed());
-                    println!("{:6.2}s audit ready", origin.elapsed().as_secs_f64());
+                let mut duration = FRAME;
+                if !trial.done && let Some(start) = trial.audit {
+                    let wait = start.elapsed();
+                    if wait >= WAIT {
+                        trial.done = true;
+                        frame = trial.render(numbers)?;
+                        ready = Some(origin.elapsed());
+                        println!("{:6.2}s audit ready wait_frames={} skipped={}",
+                            origin.elapsed().as_secs_f64(), video.sent + 1, video.skipped);
+                        if pacing != Pacing::Fixed {
+                            duration = start.elapsed() - video.last_sent;
+                        }
+                    } else {
+                        let Some(gap) = video.sample(pacing, wait, 0) else { continue };
+                        if pacing != Pacing::Fixed {
+                            duration = gap;
+                        }
+                    }
                 }
-                session.push_video_frame(frame.annex_b.clone(), FRAME).await?;
+                session.push_video_frame(frame.annex_b.clone(), duration).await?;
             }
             event = session.next_event() => match event {
                 Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
@@ -183,6 +202,10 @@ async fn observe_notes(session: &mut SkydiveSession, mut trial: Trial, numbers: 
                     if redraw {
                         frame = trial.render(numbers)?;
                         session.push_video_frame(frame.annex_b.clone(), FRAME).await?;
+                        if !trial.done && let Some(start) = trial.audit {
+                            video.sent += usize::from(video.last_sent != Duration::ZERO);
+                            video.last_sent = start.elapsed();
+                        }
                     }
                     if !results.is_empty() { session.send_command_results(batch_seq, results).await?; }
                 }
@@ -201,12 +224,12 @@ async fn observe_notes(session: &mut SkydiveSession, mut trial: Trial, numbers: 
     Ok(())
 }
 
-pub(super) async fn run(mode: &str) -> Result<()> {
+pub(super) async fn run(mode: &str, pacing: Pacing) -> Result<()> {
     let enabled = mode != "off";
     let hide_during_wait = mode == "hidden";
     let numbers =
         std::array::from_fn(|index| (1000 * (index + 1) + uuid::Uuid::new_v4().as_u128() as usize % 1000).to_string());
-    println!("notes={mode} expected={numbers:?}");
+    println!("notes={mode} pacing={pacing:?} expected={numbers:?}");
     let context = if hide_during_wait {
         format!("{MEMORY} Notes are unavailable during loading. Save before clicking Load audit.\n\n{TASK}")
     } else if enabled {
@@ -218,7 +241,7 @@ pub(super) async fn run(mode: &str) -> Result<()> {
     let mut session =
         SkydiveSession::connect(&creds, SessionConfig { context: Some(context), ..Default::default() }).await?;
     let outcome =
-        observe_notes(&mut session, Trial { enabled, hide_during_wait, ..Default::default() }, &numbers).await;
+        observe_notes(&mut session, Trial { enabled, hide_during_wait, ..Default::default() }, &numbers, pacing).await;
     session.close().await?;
     outcome
 }

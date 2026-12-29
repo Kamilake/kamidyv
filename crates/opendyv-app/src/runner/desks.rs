@@ -112,6 +112,7 @@ impl Shared {
 pub(super) struct Desks {
     shared: Arc<Shared>,
     switching: Option<Switching>,
+    pub(super) activity: Arc<AtomicBool>,
 }
 
 impl Desks {
@@ -133,7 +134,24 @@ impl Desks {
             answer: None,
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), overlay, video_controls: Arc::default() });
-        Self { shared, switching }
+        Self { shared, switching, activity: Arc::default() }
+    }
+
+    fn note_input(&self, cmd: &CommandBody) {
+        if matches!(
+            cmd.kind,
+            CommandKind::Move
+                | CommandKind::Click
+                | CommandKind::Drag
+                | CommandKind::Scroll
+                | CommandKind::Press
+                | CommandKind::Hold
+                | CommandKind::Release
+                | CommandKind::Hotkey
+                | CommandKind::Text
+        ) {
+            self.activity.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn video_controls(&self) -> Option<Arc<OverlayState>> {
@@ -237,6 +255,7 @@ impl CommandRunner for Desks {
         cmd: &CommandBody,
         cancellation: Option<&watch::Receiver<bool>>,
     ) -> CommandExecutionResult {
+        self.note_input(cmd);
         self.active().execute_cancellable(command_id, cmd, cancellation).await
     }
 
@@ -247,6 +266,7 @@ impl CommandRunner for Desks {
         cancellation: Option<&watch::Receiver<bool>>,
         approvals: &[InputApproval],
     ) -> InputOutcome {
+        self.note_input(cmd);
         let route = self.shared.state().osd.as_mut().map_or(Route::Desktop, |osd| osd.route(cmd));
         self.shared.draw();
         let result = match route {
