@@ -242,6 +242,9 @@ impl AudioSource {
 
 #[derive(Debug, clap::Args)]
 struct McpArgs {
+    #[cfg(windows)]
+    #[arg(long, help = "Serve MCP in a private child process over local Windows named pipes (experimental)")]
+    local_worker: bool,
     #[arg(long, help = "Send every captured frame instead of adapting to desktop activity")]
     fixed_fps: bool,
     #[arg(long, conflicts_with = "no_audio", help = "Alias for --audio-source microphone")]
@@ -563,6 +566,8 @@ async fn main() -> Result<ExitCode> {
             }
         },
         Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
+        #[cfg(windows)]
+        Commands::Mcp(args) if args.local_worker => mcp::local_worker::run(args.into()).await?,
         Commands::Mcp(args) => mcp::run(args.into()).await?,
         Commands::Procedure(command) => procedure::cli::run(command).await?,
         Commands::Run(args) => run_session(args.into()).await?,

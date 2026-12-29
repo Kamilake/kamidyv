@@ -1347,10 +1347,21 @@ async fn wind_down(active: Option<Active>, doctor: Option<Job>, privacy_status: 
     }
 }
 
-pub async fn run(mut opts: RunOptions) -> Result<()> {
+#[cfg(windows)]
+pub(super) mod local_worker;
+
+async fn run_on(
+    mut opts: RunOptions,
+    input: impl tokio::io::AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<()> {
     opts.pause_keys = true;
     check::refresh_in_background();
-    serve(opts, BufReader::new(tokio::io::stdin()), tokio::io::stdout(), session).await
+    serve(opts, BufReader::new(input), output, session).await
+}
+
+pub async fn run(opts: RunOptions) -> Result<()> {
+    run_on(opts, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 #[cfg(test)]

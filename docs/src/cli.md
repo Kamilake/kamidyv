@@ -1073,6 +1073,18 @@ registration also shares your screen with Skydive during each task.
 claude mcp add opendyv-live -- opendyv mcp
 ```
 
+On Windows, `opendyv mcp --local-worker` tests the same MCP interface in
+two processes. The stdio proxy starts one child with the same user, privileges,
+working directory and MCP flags. It forwards requests and responses over two
+local named pipes. Closing stdin ends the task as usual and lets the worker
+send its final response before both processes exit. This experimental option
+does not install a service, elevate permissions or change UAC behavior. Omit
+it to run in one process. To try it without screen sharing, audio or input:
+
+```powershell
+opendyv mcp --local-worker --dry-run --no-video --no-audio
+```
+
 The server takes the [session flags for run](#opendyv-run-prompt) except
 for procedure recording and `--audit-window-titles`, and the
 [privacy options](#privacy-options). The tool call supplies the prompt, so there's

@@ -63,11 +63,16 @@ impl Client {
     }
 
     async fn launch(explicit_off: bool, video: bool) -> Self {
+        Self::launch_with(explicit_off, video, &[]).await
+    }
+
+    async fn launch_with(explicit_off: bool, video: bool, extra: &[&str]) -> Self {
         let peer = MockPeer::new();
         let answerer = Arc::new(RecordingAnswerer { peer: peer.clone(), context: Mutex::default() });
         let server = MockServer::start(MockConfig { answerer: answerer.clone(), ..Default::default() }).await.unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
         cmd.args(["mcp", "--dry-run", "--no-ice-servers", "--signaling-url", &server.signaling_url()]);
+        cmd.args(extra);
         if !video {
             cmd.arg("--no-video");
         }
@@ -252,7 +257,11 @@ async fn stdio_lists_the_tools_and_rejects_overrides_before_connecting() {
 
 #[tokio::test]
 async fn default_audio_silence_progress_and_dry_run_confirmation_until_task_finish() {
-    let mut client = Client::start(false).await;
+    check_task_finish(&[]).await;
+}
+
+async fn check_task_finish(extra: &[&str]) {
+    let mut client = Client::launch_with(false, false, extra).await;
     client.call(10, json!({"prompt":"/quit"})).await;
     let prompt = client.peer.wait_for_received(1, WAIT).await.unwrap();
     assert_eq!(client.answerer.context.lock().unwrap().as_deref(), Some("/quit"));
@@ -457,8 +466,55 @@ async fn server_error_close_safety_and_terminal_commands() {
 
 #[tokio::test]
 async fn busy_ping_doctor_cancel_timeout_and_eof_during_command() {
+    check_task_shutdown(&[]).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_worker_closes_the_session_when_stdout_breaks() {
+    let mut client = Client::launch_with(true, false, &["--local-worker"]).await;
+    client.call(10, json!({"prompt":"test"})).await;
+    client.peer.wait_for_received(1, WAIT).await.unwrap();
+    drop(client.lines);
+    let _input = client.child.stdin.take().unwrap();
+    client.peer.act(vec![PeerAction::commands(1, vec![ready("wait", CommandKind::Sleep)])]).await.unwrap();
+    client.peer.wait_until(WAIT, |obs| obs.channel_closed).await.unwrap();
+    assert!(!timeout(WAIT, client.child.wait()).await.unwrap().unwrap().success());
+    client.peer.shutdown().await;
+    client.server.shutdown().await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_worker_propagates_an_oversized_request_error_with_stdin_open() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+        .args(["mcp", "--local-worker", "--dry-run", "--no-video", "--no-audio"])
+        .env("OPENDYV_NO_UPDATE_CHECK", "1")
+        .env("OPENDYV_ACCESS_TOKEN", TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&vec![b'x'; 8 * MAX_EVENT_BYTES]).await.unwrap();
+    let output = timeout(WAIT, child.wait_with_output()).await.unwrap().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP message too large"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn local_worker_preserves_progress_results_and_shutdown() {
+    check_task_finish(&["--local-worker"]).await;
+    check_task_shutdown(&["--local-worker"]).await;
+}
+
+async fn check_task_shutdown(extra: &[&str]) {
     for end in ["cancelled", "timeout", "eof"] {
-        let mut client = Client::start(true).await;
+        let mut client = Client::launch_with(true, false, extra).await;
         let mut args = json!({"prompt":"test"});
         if end == "timeout" {
             args["timeout_secs"] = json!(3.5);
