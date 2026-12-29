@@ -1173,6 +1173,14 @@ that Skydive presses. Windows doesn't deliver these keys to opendyv on the UAC
 secure desktop, or while an elevated window has the focus unless opendyv is
 elevated too.
 
+When Windows switches away from your desktop (for example, for a secure UAC
+prompt or the lock screen), an MCP video task waits for your desktop to
+return, including at startup. Respond to the prompt locally. opendyv does not
+capture or control the secure desktop or request elevation on startup. While
+waiting, task commands and timers pause, but MCP cancellation still works.
+Capture resumes with a new keyframe. A manual pause remains in effect until
+you resume it. An unrelated capture failure still ends the task.
+
 A local `--confirm-on-*` privacy gate still uses `elicitation/create` to ask
 you, without naming the target app or window title. On Linux, on macOS, in a
 ghost desktop, or if opendyv can't watch the keyboard, there is no pause key and

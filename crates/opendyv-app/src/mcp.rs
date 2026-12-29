@@ -546,9 +546,9 @@ impl Summary {
             SessionEvent::Connected => "connected".into(),
             SessionEvent::Paused(true) => {
                 self.pauses += 1;
-                "paused by the local user".into()
+                "task paused".into()
             }
-            SessionEvent::Paused(false) => "resumed by the local user".into(),
+            SessionEvent::Paused(false) => "task resumed".into(),
             SessionEvent::Status(label) => {
                 let step = report_line(&label);
                 if !step.is_empty() && self.steps.back().and_then(|last| last.label.as_ref()) != Some(&step) {
@@ -631,6 +631,38 @@ impl Summary {
 type Shutdown = Pin<Box<dyn Future<Output = ShutdownReason> + Send>>;
 type Job = Pin<Box<dyn Future<Output = ()>>>;
 
+#[cfg(windows)]
+async fn combine_pauses(
+    mut user: watch::Receiver<bool>,
+    mut desktop: watch::Receiver<bool>,
+    combined: watch::Sender<bool>,
+    report: impl Fn(bool),
+) {
+    let mut waiting = false;
+    let mut keys_open = true;
+    loop {
+        let inactive = *desktop.borrow_and_update();
+        let paused = *user.borrow_and_update() || inactive;
+        combined.send_if_modified(|state| {
+            if *state == paused {
+                return false;
+            }
+            *state = paused;
+            true
+        });
+        if inactive != waiting {
+            waiting = inactive;
+            report(waiting);
+        }
+        tokio::select! {
+            result = user.changed(), if keys_open => keys_open = result.is_ok(),
+            result = desktop.changed() => if result.is_err() {
+                return std::future::pending().await;
+            },
+        }
+    }
+}
+
 struct Active {
     id: Value,
     stop: Stop,
@@ -666,7 +698,6 @@ impl Active {
         } else {
             None
         };
-        opts.pause = keys.is_some().then(|| paused.clone());
         let overlay = Arc::<OverlayState>::default();
         let notify: Notify = {
             let output = output.clone();
@@ -678,6 +709,31 @@ impl Active {
                 }
             })
         };
+        #[cfg(windows)]
+        let monitor_desktop = opts.ghost.is_none() && !opts.no_video;
+        #[cfg(not(windows))]
+        let monitor_desktop = false;
+        #[cfg(windows)]
+        let (desktop_wait, desktop) = watch::channel(false);
+        #[cfg(windows)]
+        let (paused, monitor) = if monitor_desktop {
+            let (combined, state) = watch::channel(false);
+            let summary = summary.clone();
+            let notify = notify.clone();
+            let monitor = combine_pauses(paused, desktop, combined, move |waiting| {
+                let message = if waiting { "waiting for the Windows desktop" } else { "Windows desktop available" };
+                notify(&mut summary.lock().unwrap(), message.into());
+            });
+            (state, Some(monitor))
+        } else {
+            (paused, None)
+        };
+        opts.pause = (keys.is_some() || monitor_desktop).then(|| crate::runner::SessionPause {
+            state: paused.clone(),
+            supervised: keys.is_some(),
+            #[cfg(windows)]
+            desktop_wait: monitor_desktop.then_some(desktop_wait),
+        });
         let observe = {
             let summary = summary.clone();
             let tx = tx.clone();
@@ -744,6 +800,16 @@ impl Active {
         let request_id = id.clone();
         let finished = tx.clone();
         let job = Box::pin(async move {
+            #[cfg(windows)]
+            let result = match monitor {
+                Some(monitor) => tokio::select! {
+                    biased;
+                    _ = monitor => unreachable!(),
+                    result = run => result,
+                },
+                None => run.await,
+            };
+            #[cfg(not(windows))]
             let result = run.await;
             drop(keys);
             let mut summary = summary.lock().unwrap();
@@ -1899,6 +1965,67 @@ mod tests {
         assert!(matches!(confirm(request(ConfirmSource::Privacy)).await, ConfirmResponse::Denied { .. }));
         assert_eq!(summary.lock().unwrap().auto_approved, ["Install the runtime?"]);
         assert_eq!(*sent.lock().unwrap(), ["approved automatically: Install the runtime?"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn desktop_wait_suspends_the_deadline_without_enabling_supervision() {
+        let (messages, mut responses) = mpsc::channel(4);
+        let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
+        let start = Instant::now();
+        let args =
+            TaskArgs { prompt: "inspect".into(), deadline: Some(start + Duration::from_secs(5)), mcp_edits: vec![] };
+        let active = Active::start(
+            json!(1),
+            options(&[]),
+            args,
+            Some(json!(42)),
+            false,
+            output,
+            |opts, hooks, mut shutdown, _| async move {
+                let mut pause = opts.pause.unwrap();
+                assert!(!pause.supervised && hooks.confirm.is_none());
+                let desktop = pause.desktop_wait.unwrap();
+                desktop.send_replace(true);
+                pause.state.wait_for(|state| *state).await.unwrap();
+                quiet(&mut shutdown, 12).await;
+                desktop.send_replace(false);
+                pause.state.wait_for(|state| !*state).await.unwrap();
+                shutdown.await;
+                Ok(())
+            },
+        );
+        timeout(Duration::from_secs(20), active.job).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(17));
+        for message in ["waiting for the Windows desktop", "Windows desktop available"] {
+            assert_eq!(responses.recv().await.unwrap()["params"]["message"], message);
+        }
+        assert_eq!(responses.recv().await.unwrap()["result"]["structuredContent"]["outcome"], "timeout");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_return_does_not_clear_a_manual_pause() {
+        let (keys, user) = watch::channel(false);
+        let (wait, desktop) = watch::channel(false);
+        let (combined, mut state) = watch::channel(false);
+        let (reports, mut progress) = mpsc::unbounded_channel();
+        let monitor = combine_pauses(user, desktop, combined, |waiting| reports.send(waiting).unwrap());
+        let drive = async {
+            keys.send_replace(true);
+            state.wait_for(|paused| *paused).await.unwrap();
+            wait.send_replace(true);
+            assert_eq!(progress.recv().await, Some(true));
+            wait.send_replace(false);
+            assert_eq!(progress.recv().await, Some(false));
+            assert!(*state.borrow());
+            keys.send_replace(false);
+            state.wait_for(|paused| !*paused).await.unwrap();
+        };
+        tokio::select! {
+            _ = monitor => panic!("monitor exited"),
+            result = timeout(Duration::from_secs(2), drive) => result.unwrap(),
+        }
     }
 
     #[tokio::test(start_paused = true)]

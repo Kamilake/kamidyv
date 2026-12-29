@@ -3,6 +3,8 @@ pub mod capture;
 pub mod display;
 #[cfg(target_os = "windows")]
 mod gdi;
+#[cfg(target_os = "windows")]
+pub use gdi::desktop_receives_input;
 pub mod ghost;
 pub mod input;
 pub mod lens;

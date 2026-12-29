@@ -1,5 +1,7 @@
 mod audio_summary;
 mod desks;
+#[cfg(windows)]
+mod desktop;
 pub(crate) mod ghost_control;
 mod ghost_home;
 mod osd;
@@ -132,10 +134,18 @@ pub struct RunOptions {
     pub mirror_prompt: bool,
     /// Only `opendyv mcp` sets it: let the local user's Ctrl+C pause a live task.
     pub pause_keys: bool,
-    pub pause: Option<watch::Receiver<bool>>,
+    pub pause: Option<SessionPause>,
     /// Only `opendyv mcp` sets it: draw the K menu, which switches displays and sends the answer.
     pub osd: bool,
     pub task_notes: Option<Arc<Mutex<TaskNotes>>>,
+}
+
+#[derive(Clone)]
+pub struct SessionPause {
+    pub state: watch::Receiver<bool>,
+    pub supervised: bool,
+    #[cfg(windows)]
+    pub desktop_wait: Option<watch::Sender<bool>>,
 }
 
 impl RunOptions {
@@ -6448,7 +6458,11 @@ async fn run_authenticated(
         },
         None => None,
     };
-    let context = if opts.pause.is_some() { Some(supervised_context(context)) } else { context };
+    let context = if opts.pause.as_ref().is_some_and(|pause| pause.supervised) {
+        Some(supervised_context(context))
+    } else {
+        context
+    };
 
     let target = tokio::select! {
         biased;
@@ -6683,6 +6697,16 @@ async fn run_on_desktop(
     end: &SessionEnd,
 ) -> Result<()> {
     let on_desktop = ghost.is_none();
+    #[cfg(windows)]
+    let desktop_wait = opts.pause.as_ref().and_then(|pause| pause.desktop_wait.clone());
+    #[cfg(windows)]
+    if let Some(wait) = &desktop_wait {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            result = desktop::before_start(wait) => result?,
+        }
+    }
     let mut bind_privacy = opts.privacy.clone();
     if bind_privacy.preferences.is_none() {
         let prefs = bind_privacy.load_preferences().map_err(|_| anyhow!(UNUSABLE_PREFERENCES))?;
@@ -6883,12 +6907,28 @@ async fn run_on_desktop(
         Duration::from_secs_f64(1.0 / f64::from(fps)),
         frame_tx,
         move |cancel| {
+            #[cfg(windows)]
+            let mut capture = desktop::capture_when_active(desktop_wait.as_ref(), cancel, |_| {
+                SessionCapture::open(
+                    config.clone(),
+                    preview.clone(),
+                    annotations.clone(),
+                    provider.clone(),
+                    lens.clone(),
+                    max_width,
+                    fps,
+                    cancel,
+                )
+            })?;
+            #[cfg(not(windows))]
             let mut capture =
                 SessionCapture::open(config, preview, annotations, provider, lens, max_width, fps, cancel)?;
             capture.requests = view_requests;
             if let Some(controls) = video_controls {
                 capture.video.set_video_controls(controls);
             }
+            #[cfg(windows)]
+            let capture = desktop::DesktopCapture { capture, desktop_wait };
             Ok(capture)
         },
         async |shutdown| {
@@ -6920,7 +6960,7 @@ async fn run_on_desktop(
         audit_window_titles: opts.privacy.audit_window_titles,
         omit_privacy_stderr_labels: opts.privacy.omit_stderr_labels,
         lens: lens_slot,
-        pause: opts.pause,
+        pause: opts.pause.map(|pause| pause.state),
         ..Default::default()
     };
     loop_config

@@ -2,14 +2,36 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{HANDLE, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::PlatformError;
 use crate::display::DisplayInfo;
+
+pub fn desktop_receives_input() -> windows::core::Result<bool> {
+    let mut active = windows::core::BOOL::default();
+    unsafe {
+        let desktop = GetThreadDesktop(GetCurrentThreadId())?;
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_IO,
+            Some((&raw mut active).cast()),
+            size_of::<windows::core::BOOL>() as u32,
+            None,
+        )?;
+    }
+    Ok(active.as_bool())
+}
+
+#[test]
+fn can_query_own_desktop_without_switching() {
+    desktop_receives_input().unwrap();
+}
 
 /// A top-down 32-bit BGRA bitmap in memory, selected into a device context of its own.
 pub(crate) struct Canvas {
