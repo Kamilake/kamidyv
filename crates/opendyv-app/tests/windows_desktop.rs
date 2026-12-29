@@ -382,6 +382,96 @@ async fn focused_app() -> App {
 }
 
 #[tokio::test]
+#[ignore = "sends a real click and key to a synthetic window; leave the desktop idle"]
+async fn windows_exec_delivers_input_to_its_own_test_window() {
+    let _desktop = DESKTOP.lock().await;
+    let (width, height) = screen_size();
+    let target = (width / 2, height / 2);
+    let role = std::env::var("OPENDYV_TEST_INPUT_ROLE").unwrap_or_default();
+    if role == "send" {
+        report!("Waiting for the other test process to focus its gray window");
+        let pid = until("focused test peer", || App::focused_peer_at(target).ok_or("no test peer".into())).await;
+        let snapshot = opendyv_platform::snapshot_window_tracking().1.expect("Win32 window snapshot");
+        let peer = snapshot.windows().iter().find(|window| window.is_focused).expect("focused peer");
+        assert_eq!(peer.pid, Some(pid));
+        assert!(peer.bounds.contains(target.0, target.1));
+        if let Some(name) = &peer.executable {
+            let binary = std::env::current_exe().unwrap();
+            assert!(name.eq_ignore_ascii_case(binary.file_name().unwrap().to_str().unwrap()));
+        }
+        report!("Sending to test process {pid}; executable known: {}", peer.executable.is_some());
+        send_exec_input(target, || App::focused_peer_at(target) == Some(pid)).await;
+        return;
+    }
+    assert!(role.is_empty() || role == "receive", "expected OPENDYV_TEST_INPUT_ROLE=send or receive");
+    let app = App::open_for_exec((target.0 - 160, target.1 - 100, 320, 200), PAPER);
+    app.bring_forward();
+    if !app.is_foreground() {
+        report!("Click the small gray test window to focus it.");
+    }
+    until("test window focus", || {
+        (app.is_foreground() && app.is_hit_at(target)).then_some(()).ok_or("test window not focused".into())
+    })
+    .await;
+    let snapshot = opendyv_platform::snapshot_window_tracking().1.expect("Win32 window snapshot");
+    let window = snapshot.window(opendyv_platform::WindowId(app.id() as u64)).expect("tracked test window");
+    assert_eq!(window.pid, Some(std::process::id()));
+    assert!(window.is_focused && window.bounds.contains(target.0, target.1));
+    report!(
+        "Win32 tracker matched the focused test window and click location; executable known: {}",
+        window.executable.is_some()
+    );
+    if role.is_empty() {
+        send_exec_input(target, || app.is_foreground() && app.is_hit_at(target) && app.received().focus_lost == 0)
+            .await;
+    } else {
+        report!("Receiving in test process {}", std::process::id());
+    }
+    let unmarked = until("one Enigo click and one key", || {
+        let received = app.received();
+        let delivered = received.clicks == [target]
+            && received.button_ups == 1
+            && received.keys == [KEY_A]
+            && received.key_ups == [KEY_A]
+            && received.focus_lost == 0;
+        delivered.then_some(received.unmarked).ok_or_else(|| {
+            format!(
+                "clicks={:?}, button ups={}, key downs={}, key ups={}, focus lost={}, unmarked={}",
+                received.clicks,
+                received.button_ups,
+                received.keys.len(),
+                received.key_ups.len(),
+                received.focus_lost,
+                received.unmarked
+            )
+        })
+    })
+    .await;
+    report!("Enigo click at {target:?} and VK_A down/up, focus retained; unmarked events: {unmarked}");
+}
+
+async fn send_exec_input(target: (i32, i32), focused: impl Fn() -> bool) {
+    let config = tempfile::tempdir().unwrap();
+    let mut succeeded = true;
+    for command in [format!("click {},{}", target.0, target.1), "press a".into()] {
+        assert!(opendyv_platform::desktop_receives_input().unwrap());
+        assert!(focused(), "test window lost focus");
+        let output = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+            .args(["exec", &command])
+            .env("OPENDYV_CONFIG_DIR", config.path())
+            .env("OPENDYV_NO_UPDATE_CHECK", "1")
+            .kill_on_drop(true)
+            .output();
+        let output = timeout(WAIT, output).await.unwrap().unwrap();
+        assert!(output.status.success(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        report!("{command}: {result}");
+        succeeded &= result["ok"] == true;
+    }
+    assert!(succeeded, "exec reported input failure");
+}
+
+#[tokio::test]
 #[ignore = "needs a visible desktop, run only on a disposable Windows desktop"]
 async fn windows_doctor_reports_the_overlay_as_available() {
     let config = tempfile::tempdir().unwrap();

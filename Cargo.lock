@@ -3435,6 +3435,7 @@ dependencies = [
  "clap",
  "directories",
  "eframe",
+ "enigo",
  "flate2",
  "libc",
  "opendyv-auth",

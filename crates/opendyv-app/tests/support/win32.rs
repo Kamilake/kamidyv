@@ -19,11 +19,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetForegroundWindow,
+    GetMessageExtraInfo, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WNDCLASSW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -34,13 +35,17 @@ pub type Area = (i32, i32, i32, i32);
 pub struct Received {
     /// Left clicks, in screen pixels.
     pub clicks: Vec<(i32, i32)>,
+    pub button_ups: usize,
     pub keys: Vec<u16>,
+    pub key_ups: Vec<u16>,
+    pub unmarked: usize,
     /// How often the window lost the keyboard focus or was deactivated.
     pub focus_lost: usize,
 }
 
 struct Painted {
     color: Rgb,
+    enigo_only: bool,
     received: Arc<Mutex<Received>>,
 }
 
@@ -57,8 +62,28 @@ pub struct App {
 
 impl App {
     pub fn open(area: Area, color: Rgb, topmost: bool) -> Self {
+        Self::open_window(area, color, topmost, false)
+    }
+
+    pub fn open_for_exec(area: Area, color: Rgb) -> Self {
+        Self::open_window(area, color, true, true)
+    }
+
+    pub fn focused_peer_at((x, y): (i32, i32)) -> Option<u32> {
+        let mut pid = 0;
+        unsafe {
+            let window = FindWindowW(w!("opendyv.test.app"), w!("synthetic app")).ok()?;
+            if GetForegroundWindow() != window || WindowFromPoint(POINT { x, y }) != window {
+                return None;
+            }
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+        (pid != 0 && pid != std::process::id()).then_some(pid)
+    }
+
+    fn open_window(area: Area, color: Rgb, topmost: bool, enigo_only: bool) -> Self {
         let received = Arc::new(Mutex::new(Received::default()));
-        let painted = Painted { color, received: Arc::clone(&received) };
+        let painted = Painted { color, enigo_only, received: Arc::clone(&received) };
         let (opened, window) = mpsc::channel();
         let thread = thread::spawn(move || {
             PAINTED.set(Some(painted));
@@ -143,7 +168,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     let note = |change: &dyn Fn(&mut Received)| {
         PAINTED.with_borrow(|app| {
             if let Some(app) = app {
-                change(&mut app.received.lock().unwrap());
+                let mut received = app.received.lock().unwrap();
+                if app.enigo_only
+                    && matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP)
+                    && unsafe { GetMessageExtraInfo() }.0 != enigo::EVENT_MARKER as isize
+                {
+                    received.unmarked += 1;
+                } else {
+                    change(&mut received);
+                }
             }
         });
     };
@@ -153,7 +186,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             let (left, top, ..) = window_area(window);
             note(&|received| received.clicks.push((left + x, top + y)));
         }
+        WM_LBUTTONUP => note(&|received| received.button_ups += 1),
         WM_KEYDOWN => note(&|received| received.keys.push(wparam.0 as u16)),
+        WM_KEYUP => note(&|received| received.key_ups.push(wparam.0 as u16)),
         WM_KILLFOCUS => note(&|received| received.focus_lost += 1),
         WM_ACTIVATE if wparam.0 & 0xffff == 0 => note(&|received| received.focus_lost += 1),
         WM_PAINT => {
