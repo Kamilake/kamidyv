@@ -4,7 +4,7 @@ mod notes;
 
 use super::{PrivacyPolicyHandle, TaskNote, TaskNotes, TokenRedactor};
 use opendyv_platform::overlay::{OverlayDrawable, OverlayStyle};
-use opendyv_platform::{DisplayInfo, PictureSize};
+use opendyv_platform::{DisplayInfo, Hotkey, PictureSize};
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint};
 
 const RADIUS: f64 = 28.0;
@@ -46,6 +46,7 @@ enum Page {
 pub(super) enum Route {
     /// Not for the menu: run the command on the desktop.
     Desktop,
+    Navigate,
     Handled,
     Refused(&'static str),
     Switch(usize),
@@ -233,6 +234,19 @@ impl Osd {
         }
     }
 
+    fn navigation(cmd: &CommandBody) -> bool {
+        let Some(sequence) = cmd.name.as_deref().or(cmd.key.as_deref()) else { return false };
+        let Ok(chord) = Hotkey::parse(sequence) else { return false };
+        ["alt+tab", "alt+shift+tab", "ctrl+tab", "ctrl+shift+tab", "ctrl+l"]
+            .iter()
+            .any(|name| Hotkey::parse(name).is_ok_and(|nav| nav == chord.resolved()))
+    }
+
+    pub(super) fn navigated(&mut self) {
+        self.page = Page::Closed;
+        self.dismissed_editor = false;
+    }
+
     pub(super) fn route(&mut self, cmd: &CommandBody) -> Route {
         let Some(picture) = self.picture else { return Route::Desktop };
         let absolute = cmd.relative != Some(true) && cmd.x.is_some() && cmd.y.is_some();
@@ -287,6 +301,9 @@ impl Osd {
                 Some(at) if !std::mem::take(&mut self.dragged) => self.click(picture, at),
                 _ => Route::Desktop,
             },
+            CommandKind::Hotkey if (self.dismissed_editor || self.page != Page::Closed) && Self::navigation(cmd) => {
+                Route::Navigate
+            }
             CommandKind::Text | CommandKind::Press | CommandKind::Hotkey | CommandKind::Hold | CommandKind::Scroll
                 if self.page == Page::Notes =>
             {
@@ -561,6 +578,27 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, OverlayDrawable::Label { text, .. } if text.contains("Private")))
         );
+    }
+
+    #[test]
+    fn navigation_after_editing_preserves_drafts_and_waits_for_success() {
+        for name in ["Alt+Tab", "Shift + Alt + Tab", "Control+Tab", "Ctrl+Shift+Tab", "Ctrl+L"] {
+            let mut osd = osd();
+            osd.page = Page::Notes;
+            let typing = CommandBody { text: Some("Draft".into()), ..CommandBody::empty(CommandKind::Text) };
+            let hotkey = |key: &str| CommandBody { name: Some(key.into()), ..CommandBody::empty(CommandKind::Hotkey) };
+            assert_eq!(osd.route(&typing), Route::Handled);
+            assert_eq!(osd.route(&hotkey(name)), Route::Navigate);
+            assert_eq!(osd.page, Page::Notes);
+            assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Handled);
+            assert_eq!(osd.route(&hotkey("ctrl+v")), Route::Refused("click_target_first"));
+            let fallback = CommandBody { key: Some(name.into()), ..CommandBody::empty(CommandKind::Hotkey) };
+            assert_eq!(osd.route(&fallback), Route::Navigate);
+            assert_eq!(osd.route(&typing), Route::Refused("click_target_first"));
+            osd.navigated();
+            assert_eq!(osd.route(&typing), Route::Desktop);
+            assert_eq!(osd.task_notes().note_draft.unwrap().title, "Draft");
+        }
     }
 
     #[test]

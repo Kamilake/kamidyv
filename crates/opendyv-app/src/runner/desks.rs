@@ -253,6 +253,16 @@ impl CommandRunner for Desks {
         self.shared.draw();
         let result = match route {
             Route::Handled if cmd.kind != CommandKind::Release => Ok(()),
+            Route::Navigate => {
+                let outcome = self.active().execute_confirmable(command_id, cmd, cancellation, approvals).await;
+                if matches!(&outcome, InputOutcome::Done(result) if result.ok) {
+                    if let Some(osd) = &mut self.shared.state().osd {
+                        osd.navigated();
+                    }
+                    self.shared.draw();
+                }
+                return outcome;
+            }
             Route::Desktop | Route::Handled => {
                 return self.active().execute_confirmable(command_id, cmd, cancellation, approvals).await;
             }
