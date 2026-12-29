@@ -1,11 +1,11 @@
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opendyv_lab::mock::{MockConfig, MockPeer, MockServer, PeerAction};
+use opendyv_lab::mock::{AnswerFuture, MockConfig, MockPeer, MockServer, PeerAction, SdpAnswerer};
 use opendyv_protocol::{
     CONFIRM_CONTINUED_OUTPUT, ClientEvent, CloseReason, CommandBody, CommandKind, CommandUpdate, CommandUpdateOp,
-    MAX_EVENT_BYTES, SafetyOutcome, ServerEvent,
+    MAX_EVENT_BYTES, OfferRequest, SafetyOutcome, ServerEvent,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -35,10 +35,23 @@ fn ready(id: &str, kind: CommandKind) -> CommandUpdate {
     }
 }
 
+struct RecordingAnswerer {
+    peer: MockPeer,
+    context: Mutex<Option<String>>,
+}
+
+impl SdpAnswerer for RecordingAnswerer {
+    fn answer<'a>(&'a self, offer: &'a OfferRequest, session_id: &'a str) -> AnswerFuture<'a> {
+        self.context.lock().unwrap().clone_from(&offer.session.context);
+        self.peer.answer(offer, session_id)
+    }
+}
+
 struct Client {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
     peer: MockPeer,
+    answerer: Arc<RecordingAnswerer>,
     server: MockServer,
     explicit_off: bool,
     progress: Vec<String>,
@@ -51,8 +64,8 @@ impl Client {
 
     async fn launch(explicit_off: bool, video: bool) -> Self {
         let peer = MockPeer::new();
-        let server =
-            MockServer::start(MockConfig { answerer: Arc::new(peer.clone()), ..Default::default() }).await.unwrap();
+        let answerer = Arc::new(RecordingAnswerer { peer: peer.clone(), context: Mutex::default() });
+        let server = MockServer::start(MockConfig { answerer: answerer.clone(), ..Default::default() }).await.unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
         cmd.args(["mcp", "--dry-run", "--no-ice-servers", "--signaling-url", &server.signaling_url()]);
         if !video {
@@ -77,7 +90,7 @@ impl Client {
             .spawn()
             .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut client = Self { child, lines, peer, server, explicit_off, progress: vec![] };
+        let mut client = Self { child, lines, peer, answerer, server, explicit_off, progress: vec![] };
         client.send(json!({"id":1,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{"elicitation":{}},"clientInfo":{"name":"test","version":"1"}
         }})).await;
@@ -242,6 +255,7 @@ async fn default_audio_silence_progress_and_dry_run_confirmation_until_task_fini
     let mut client = Client::start(false).await;
     client.call(10, json!({"prompt":"/quit"})).await;
     let prompt = client.peer.wait_for_received(1, WAIT).await.unwrap();
+    assert_eq!(client.answerer.context.lock().unwrap().as_deref(), Some("/quit"));
     assert!(matches!(prompt,ClientEvent::InputTextAppend {text,..} if text == "/quit"));
     client.peer.wait_until(WAIT, |obs| obs.audio.first().is_some_and(|audio| audio.frames >= 5)).await.unwrap();
     let observed = client.peer.observation();

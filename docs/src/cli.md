@@ -1086,15 +1086,23 @@ cannot change the source in a tool request.
 Pass `--idle-finish <SECS>` (a positive integer, off by default, `mcp`
 only) to end a task once Skydive has gone quiet. Details follow the tool list.
 
+To help Skydive remember the task across long waits, `mcp` includes the
+prompt in the initial signaling request (`session.context`) and still sends
+it once as a text event after connecting. These are two copies of one task,
+not a retry. If the full context including built-in instructions, file text,
+separators and prompt would exceed 32,768 UTF-8 bytes, `mcp` skips only the
+extra prompt copy. It never truncates the prompt or standing instructions.
+
 Pass `--context-file <FILE>` (`mcp` only) to give every task standing
-instructions. The server reads the file when each task starts and sends its
-text as the session's context, apart from the task's prompt. The file is read
+instructions. The server reads the file when each task starts and places its
+text after any built-in instructions and before the prompt. The file is read
 before anything else starts, and a cancellation or the task's `timeout_secs`
 ends a read that stalls. A file that can't be read, or that isn't a regular
 file (a FIFO, a device, a directory), fails the task.
 
-Keep `--context-file` short, around a few KiB of standing instructions, and at
-most `32,768` UTF-8 bytes, or `32 KiB`, against the default live endpoint at
+Keep `--context-file` short, around a few KiB, to leave room for the built-in
+instructions and the task prompt. The observed limit for the entire context
+is `32,768` UTF-8 bytes, or `32 KiB`, against the default live endpoint at
 `https://chatgpt.com/realtime/sd`. In live tests on 2026-12-28 UTC, the server
 accepted up to `32,768` decoded UTF-8 bytes with full start, middle, and end
 marker recall, and rejected `32,769` UTF-8 bytes over the DataChannel before

@@ -114,6 +114,7 @@ pub struct RunOptions {
     pub idle_finish: Option<Duration>,
     /// Only `opendyv mcp` sets it: a file whose text is sent as each session's `context`.
     pub context_file: Option<std::path::PathBuf>,
+    pub mirror_prompt: bool,
     /// Only `opendyv mcp` sets it: let the local user's Ctrl+C pause a live task.
     pub pause_keys: bool,
     pub pause: Option<watch::Receiver<bool>>,
@@ -6609,6 +6610,18 @@ fn supervised_context(context: Option<String>) -> String {
     }
 }
 
+fn with_task_prompt(context: Option<String>, prompt: &str) -> Option<String> {
+    const LIVE_CONTEXT_BYTES: usize = 32_768;
+    let separator = if context.as_deref().is_none_or(str::is_empty) { "" } else { "\n\n" };
+    if context.as_ref().map_or(0, String::len) + separator.len() + prompt.len() > LIVE_CONTEXT_BYTES {
+        return context;
+    }
+    let mut text = context.unwrap_or_default();
+    text.push_str(separator);
+    text.push_str(prompt);
+    Some(text)
+}
+
 /// Reads `--context-file` on a thread of its own, so a read that stalls holds up neither the
 /// caller nor the runtime's shutdown. Only a regular file is read: opening a FIFO with no writer
 /// would never return.
@@ -6806,6 +6819,10 @@ async fn run_on_desktop(
         (true, Some(text)) => Some(format!("{}\n\n{text}", desks::OSD_CONTEXT)),
         (true, None) => Some(desks::OSD_CONTEXT.into()),
         (false, context) => context,
+    };
+    let context = match opts.initial_prompt.as_deref() {
+        Some(prompt) if opts.mirror_prompt => with_task_prompt(context, prompt),
+        _ => context,
     };
 
     let mut peer = PeerConfig::default();
@@ -8112,6 +8129,18 @@ pub(crate) mod tests {
 
         assert_eq!(runner.release_calls.load(Ordering::SeqCst), 1);
         assert_eq!(session.close_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn task_prompt_fits_only_as_a_whole_in_the_remaining_context_bytes() {
+        let prompt = "\u{ac00}";
+        assert_eq!(with_task_prompt(None, prompt).as_deref(), Some(prompt));
+        assert_eq!(with_task_prompt(None, &"x".repeat(32_769)), None);
+        let mut base = format!("{}\n\n{}\n\nUse Edge.", desks::OSD_CONTEXT, SUPERVISED_CONTEXT);
+        base.push_str(&"x".repeat(32_768 - base.len() - 2 - prompt.len()));
+        assert_eq!(with_task_prompt(Some(base.clone()), prompt), Some(format!("{base}\n\n{prompt}")));
+        base.push('x');
+        assert_eq!(with_task_prompt(Some(base.clone()), prompt), Some(base));
     }
 
     #[tokio::test]

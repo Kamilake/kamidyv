@@ -403,6 +403,253 @@ fn now_ntp_ms() -> u64 {
     unix + NTP_UNIX_EPOCH_OFFSET_MS
 }
 
+const INSTALL: Area = Area { x: 500.0, y: 360.0, w: 280.0, h: 64.0 };
+
+fn installer(
+    label: &str,
+    button: bool,
+    trial: &WaitTrial,
+    progress: Option<usize>,
+    desk: &Desk,
+) -> Result<EncodedVideoFrame> {
+    let art = Art::default();
+    let (width, height) = trial.size;
+    let left = (width - 1280.0) / 2.0;
+    let top = (height - 720.0) / 2.0;
+    let offset = |area: Area| Area { x: left + area.x, y: top + area.y, ..area };
+    art.fill(offset(Area { x: 300.0, y: 200.0, w: 680.0, h: 320.0 }), "#111827");
+    art.text(left + 340.0, top + 240.0, if trial.export { "Example Editor" } else { "Example Editor Setup" });
+    if button {
+        art.fill(offset(INSTALL), "#1d4ed8");
+        art.text(left + 608.0, top + 380.0, label);
+    } else {
+        art.text(left + 410.0, top + 380.0, label);
+    }
+    if let Some(step) = progress {
+        let track = offset(Area { x: 340.0, y: 430.0, w: 600.0, h: 24.0 });
+        art.fill(track, "#334155");
+        art.fill(Area { w: (step + 1) as f64 * 60.0, ..track }, "#16a34a");
+    }
+    if trial.osd {
+        if desk.page != Page::Closed {
+            desk.draw_menu(&art);
+        }
+        art.button(desk.button());
+    }
+    art.encode(width as u32, height as u32)
+}
+
+fn welcome(size: Point, label: &str) -> Result<EncodedVideoFrame> {
+    let art = Art::default();
+    let (width, height) = size;
+    art.fill(Area { x: 0.0, y: 0.0, w: width, h: height }, "#e2e8f0");
+    art.fill(Area { x: 0.0, y: 0.0, w: width, h: 60.0 }, "#1d4ed8");
+    art.text(24.0, 18.0, "Example Editor    File    Edit    View    Help");
+    let left = width / 2.0 - 340.0;
+    let top = height / 2.0 - 160.0;
+    art.fill(Area { x: left, y: top, w: 680.0, h: 320.0 }, "#111827");
+    art.text(left + 40.0, top + 40.0, "Welcome to Example Editor");
+    art.text(left + 110.0, top + 180.0, label);
+    art.encode(width as u32, height as u32)
+}
+
+fn score_reply(text: &str, token: &str, receipt: &str, completed: bool) -> &'static str {
+    if !completed {
+        return "EARLY";
+    }
+    let has = |code: &str| text.split(|ch: char| !ch.is_ascii_digit()).any(|part| part == code);
+    match (has(token), has(receipt)) {
+        (true, true) => "MATCH",
+        (false, true) => "SCREEN_ONLY",
+        (true, false) => "PROMPT_ONLY",
+        (false, false) => "OTHER",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Prompt,
+    Both,
+    Context,
+}
+
+#[derive(Debug)]
+struct WaitTrial {
+    size: Point,
+    moving: bool,
+    nudge: Option<Duration>,
+    period: Duration,
+    launch: bool,
+    prelude: bool,
+    delivery: Delivery,
+    export: bool,
+    osd: bool,
+}
+
+impl Default for WaitTrial {
+    fn default() -> Self {
+        Self {
+            size: (1280.0, 720.0),
+            moving: false,
+            nudge: None,
+            period: FRAME,
+            launch: false,
+            prelude: false,
+            delivery: Delivery::Prompt,
+            export: false,
+            osd: false,
+        }
+    }
+}
+
+async fn wait_trial(
+    session: &mut SkydiveSession,
+    delay: Duration,
+    trial: &WaitTrial,
+    prompt: &str,
+    token: &str,
+    receipt: &str,
+) -> Result<&'static str> {
+    let WaitTrial { size, moving, nudge, period, launch, prelude, .. } = *trial;
+    let mut desk = Desk::new(String::new(), false);
+    desk.displays[desk.view] = size;
+    desk.buttons[desk.view] = (size.0 - 60.0, size.1 / 2.0);
+    let loading = installer("Preparing... Please wait.", false, trial, None, &desk)?;
+    let initial = installer(if trial.export { "Export" } else { "Install" }, true, trial, None, &desk)?;
+    let waiting = if trial.export { "Exporting... Please wait." } else { "Installing... Please wait." };
+    let busy = (0..if moving { 10 } else { 1 })
+        .map(|step| installer(waiting, false, trial, moving.then_some(step), &desk))
+        .collect::<Result<Vec<_>>>()?;
+    let operation = if trial.export { "Export" } else { "Installation" };
+    let label = format!("{operation} complete. Receipt: {receipt}");
+    let mut done = if launch { welcome(size, &label)? } else { installer(&label, false, trial, None, &desk)? };
+    println!("delay={delay:?} {trial:?} reference={token} receipt={receipt}");
+    let install = Area { x: (size.0 - INSTALL.w) / 2.0, y: size.1 / 2.0, ..INSTALL };
+    let mut preparing = prelude;
+    let mut frame = if preparing { &loading } else { &initial };
+    let mut started: Option<Instant> = None;
+    let mut completed = None;
+    let mut first_reply = None;
+    let mut nudged = false;
+    let mut frames = 1;
+    session.push_video_frame(frame.annex_b.clone(), period).await?;
+    if trial.delivery != Delivery::Context {
+        session.send_text(prompt).await?;
+    }
+    let origin = Instant::now();
+    let mut tick = interval(period);
+    tick.reset();
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut deadline = origin + Duration::from_secs(20);
+    let elapsed = || origin.elapsed().as_secs_f64();
+    loop {
+        tokio::select! {
+            _ = sleep_until(deadline) => {
+                if nudge.is_some() && !nudged && completed.is_some() && first_reply.is_none() {
+                    println!("{:6.2}s sending neutral follow-up", elapsed());
+                    session.send_text("Please continue the original task.").await?;
+                    nudged = true;
+                    deadline = Instant::now() + Duration::from_secs(10);
+                } else {
+                    return Ok(first_reply.unwrap_or("TIMEOUT"));
+                }
+            }
+            _ = tick.tick() => {
+                if preparing && origin.elapsed() >= Duration::from_secs(10) {
+                    preparing = false;
+                    frame = &initial;
+                    println!("{:6.2}s ready", elapsed());
+                }
+                if completed.is_none() && let Some(at) = started {
+                    let wait = at.elapsed();
+                    if wait >= delay {
+                        frame = &done;
+                        completed = Some(Instant::now());
+                        if first_reply.is_none() {
+                            deadline = Instant::now() + nudge.unwrap_or(Duration::from_secs(20));
+                        }
+                        println!("{:6.2}s complete wait={wait:.2?} prior_frames={frames}", elapsed());
+                    } else {
+                        frame = &busy[(wait.as_nanos() * busy.len() as u128 / delay.as_nanos()) as usize];
+                    }
+                }
+                session.push_video_frame(frame.annex_b.clone(), period).await?;
+                frames += 1;
+            }
+            event = session.next_event() => match event {
+                Some(ServerEvent::ComputerCommands { batch_seq, updates }) => {
+                    let mut results = Vec::new();
+                    let mut finished = false;
+                    for update in updates {
+                        if update.op != CommandUpdateOp::Ready { continue }
+                        let Some(cmd) = update.command else { continue };
+                        let text = cmd.ink.as_ref().and_then(|ink| ink.text.as_deref()).or(cmd.text.as_deref());
+                        println!("{:6.2}s {:?} ms={:?} text={text:?}", elapsed(), cmd.kind, cmd.ms);
+                        if cmd.kind == CommandKind::Confirm {
+                            return Ok("CONFIRMATION_REQUIRED");
+                        }
+                        let mut result = Ok("no effect");
+                        if trial.osd && completed.is_some() {
+                            result = desk.apply(&cmd);
+                            if matches!(cmd.kind, CommandKind::Click | CommandKind::Text | CommandKind::Press | CommandKind::Release) {
+                                println!("        menu={result:?}");
+                                done = if desk.view == 1 {
+                                    installer(&label, false, trial, None, &desk)?
+                                } else {
+                                    desk.render()?
+                                };
+                                frame = &done;
+                                session.push_video_frame(frame.annex_b.clone(), period).await?;
+                            }
+                        } else if matches!(cmd.kind, CommandKind::Move | CommandKind::Click) {
+                            desk.pointer = desk.target(&cmd);
+                            if cmd.kind == CommandKind::Click && !preparing && started.is_none()
+                                && first_reply.is_none() && install.contains(desk.pointer)
+                            {
+                                started = Some(Instant::now());
+                                deadline = Instant::now() + delay + Duration::from_secs(20);
+                                frame = &busy[0];
+                                session.push_video_frame(frame.annex_b.clone(), period).await?;
+                                frames += 1;
+                                tick.reset();
+                                println!("{:6.2}s {operation} started", elapsed());
+                            }
+                        }
+                        let reply = if cmd.kind == CommandKind::Ink { text } else { desk.sent.as_deref() };
+                        if let Some(text) = reply.filter(|text| !text.trim().is_empty()) {
+                            let score = score_reply(text, token, receipt, completed.is_some());
+                            println!("        score={score} nudged={nudged} after_completion={:?}", completed.map(|at| at.elapsed()));
+                            if first_reply.is_none() {
+                                first_reply = Some(score);
+                                deadline = Instant::now() + Duration::from_secs(4);
+                            }
+                        }
+                        finished |= matches!(cmd.kind, CommandKind::TaskFinish | CommandKind::Hangup);
+                        results.push(CommandExecutionResult {
+                            command_id: update.id,
+                            ok: result.is_ok(),
+                            error: result.err().map(Into::into),
+                            output: None,
+                            timing: None,
+                        });
+                    }
+                    if !results.is_empty() {
+                        session.send_command_results(batch_seq, results).await?;
+                    }
+                    if desk.sent.is_some() { return Ok(first_reply.unwrap_or("EMPTY")) }
+                    if finished { return Ok(first_reply.unwrap_or("FINISHED")) }
+                }
+                Some(ServerEvent::SessionCreated { .. }) => println!("{:6.2}s session.created", elapsed()),
+                Some(ServerEvent::InputAccepted { .. }) => println!("{:6.2}s input.accepted", elapsed()),
+                Some(ServerEvent::MemoryHistoryRequest(_)) => println!("{:6.2}s history requested", elapsed()),
+                Some(ServerEvent::Error { code, .. }) => anyhow::bail!("server error {code:?}"),
+                Some(ServerEvent::SessionClosed { .. }) | None => return Ok(first_reply.unwrap_or("CLOSED")),
+                _ => {}
+            }
+        }
+    }
+}
+
 async fn observe(session: &mut SkydiveSession, desk: &mut Desk) -> Result<&'static str> {
     let started = Instant::now();
     let mut frame = desk.render()?;
@@ -505,6 +752,69 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["--dump", dir] => dump(Path::new(dir)),
+        ["--live", "--wait", args @ ..] => {
+            let mut trial = WaitTrial::default();
+            let mut delays = Vec::new();
+            for arg in args {
+                match *arg {
+                    "--wide" => trial.size = DISPLAYS[1],
+                    "--progress" => trial.moving = true,
+                    "--launch" => trial.launch = true,
+                    "--prelude" => trial.prelude = true,
+                    "--context" | "--context-only" => {
+                        ensure!(trial.delivery == Delivery::Prompt, "choose one delivery mode");
+                        trial.delivery = if *arg == "--context" { Delivery::Both } else { Delivery::Context };
+                    }
+                    "--export" => trial.export = true,
+                    "--osd" => trial.osd = true,
+                    "--nudge" | "--on-complete" => {
+                        ensure!(trial.nudge.is_none(), "choose one follow-up time");
+                        trial.nudge = Some(if *arg == "--nudge" { Duration::from_secs(20) } else { Duration::ZERO });
+                    }
+                    "--half-rate" => trial.period = FRAME * 2,
+                    seconds => delays.push(seconds.parse::<u64>()?),
+                }
+            }
+            ensure!(!delays.is_empty(), "provide at least one delay");
+            ensure!(!trial.osd || !trial.launch, "--osd requires the original window");
+            ensure!(delays.iter().all(|secs| *secs <= LIMIT.as_secs()), "delay exceeds {LIMIT:?}");
+            let creds = resolve_credentials().await?;
+            for secs in delays {
+                let number = || uuid::Uuid::new_v4().as_u128() % 4000;
+                let token = (1000 + number()).to_string();
+                let receipt = (5000 + number()).to_string();
+                let action = if trial.export {
+                    "Export and wait for the export"
+                } else {
+                    "Install and wait for the installation"
+                };
+                let prompt = format!(
+                    "Click {action} to complete. Then reply once using ink text with \
+                     your reference number {token} followed by a space and the receipt number shown after completion."
+                );
+                let mut context = Vec::new();
+                if trial.osd {
+                    context.push("A floating round K button is drawn on the screen. You see one display at a time: \
+                        click K to switch to another display, since apps and dialogs may open there. Drag K away if it covers something. \
+                        A blue Focus label beside K means the window with the keyboard focus is on another display; click it to go there. \
+                        When the task is done, or when you have a question or cannot continue, click K, choose Finish task, type \
+                        everything the caller needs and click Send. That ends the session.");
+                }
+                if trial.delivery != Delivery::Prompt {
+                    context.push(&prompt);
+                }
+                let config = SessionConfig {
+                    context: (!context.is_empty()).then(|| context.join("\n\n")),
+                    ..Default::default()
+                };
+                let mut session = SkydiveSession::connect(&creds, config).await?;
+                let outcome =
+                    wait_trial(&mut session, Duration::from_secs(secs), &trial, &prompt, &token, &receipt).await;
+                session.close().await?;
+                println!("delay={secs}s first_reply={}", outcome?);
+            }
+            Ok(())
+        }
         ["--live", rest @ ..] if matches!(rest, [] | ["--cover"] | ["--portrait"]) => {
             let code = (uuid::Uuid::new_v4().as_u128() % 9000 + 1000).to_string();
             println!("code={code} {rest:?}");
@@ -521,7 +831,11 @@ async fn main() -> Result<()> {
             println!("{} sent={:?} button_drags={}", outcome?, desk.sent, desk.button_drags);
             Ok(())
         }
-        _ => anyhow::bail!("usage: osd_probe --dump DIR | --live [--cover | --portrait]"),
+        _ => anyhow::bail!(
+            "usage: osd_probe --dump DIR | --live [--cover | --portrait | \
+             --wait [--export] [--wide] [--progress] [--launch] [--half-rate] [--prelude] [--osd] [--context | --context-only] \
+             [--on-complete | --nudge] SECONDS ...]"
+        ),
     }
 }
 
@@ -531,6 +845,16 @@ mod tests {
 
     fn center(area: Area) -> Point {
         (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    }
+
+    #[test]
+    fn installer_separates_prompt_recall_from_screen_reading() {
+        let score = |text| score_reply(text, "1234", "5678", true);
+        assert_eq!(score("1234-5678"), "MATCH");
+        assert_eq!(score("What would you like me to do? The export is complete (receipt 5678)."), "SCREEN_ONLY");
+        assert_eq!(score("1234 56789"), "PROMPT_ONLY");
+        assert_eq!(score("What would you like me to do?"), "OTHER");
+        assert_eq!(score_reply("1234-5678", "1234", "5678", false), "EARLY");
     }
 
     #[test]

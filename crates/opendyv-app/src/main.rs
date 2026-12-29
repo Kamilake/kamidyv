@@ -369,6 +369,7 @@ impl From<McpArgs> for RunOptions {
         options.audio_source = if args.audio { AudioSource::Microphone } else { args.audio_source };
         options.idle_finish = args.idle_finish.map(|secs| std::time::Duration::from_secs(secs.into()));
         options.context_file = args.context_file;
+        options.mirror_prompt = true;
         options.osd = true;
         options.privacy.cli = args.privacy.cli_privacy();
         options.privacy.lens = args.lens.choice();
@@ -410,6 +411,7 @@ impl SessionFlags {
             ice_servers: ice_server_override(self.ice_servers, self.no_ice_servers),
             idle_finish: None,
             context_file: None,
+            mirror_prompt: false,
             pause_keys: false,
             pause: None,
             osd: false,

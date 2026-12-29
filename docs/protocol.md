@@ -159,6 +159,60 @@ cargo run -p opendyv-app --example resolution_probe -- --live 5120 3584 3840
 cargo run -p opendyv-app --example resolution_probe -- --live --x264 5120 3840 3841 3842 3904
 ```
 
+### Task recall after a video wait
+
+On 2026-12-29, a synthetic desktop reproduced a spontaneous `ink` question
+after a wait. Each trial opened a fresh live Skydive session, sent H.264
+keyframes at 4 fps and asked for two random numbers: a reference in the task
+and a receipt shown only after completion. The wait started on the first
+button hit. No desktop, microphone or input executor was opened. This tests
+the peer directly, without the MCP idle or written-reply timers.
+
+With the K menu instructions in `session.context` and the task in one text
+event, Skydive clicked Export, waited 20.19 s (82 frames sent before the
+completion picture, including startup), then wrote **"What would you like me
+to do?"** 1.72 s after that picture. No follow-up input was sent. The next
+move came about 3 s after the question. In another trial with only a static
+K button, it asked the same question and quoted the correct receipt but not
+the reference. Some trials asked before clicking (`EARLY`); those are not
+evidence of a wait-related failure.
+
+| 3136x1312, working K menu, Export | Completed waits tested | First reply |
+| --- | --- | --- |
+| Task in text only | 20 s | Question, neither number |
+| Task in both context and text | 10, 20, 30 s | Both numbers each time |
+| Task in context only, no text event | 10, 20 s | Both numbers each time |
+
+These are individual observations, not success rates or a fixed timeout.
+Without K instructions, a 1280x720 installation retained both numbers at
+40 s, while 3136x1312 sometimes went silent at 20 s. With a neutral follow-up
+immediately after completion, the latter recalled both at 18 s but asked for
+the original task at 20 s. At 2 fps it recalled both at 30 s but asked at
+40 s. Ten seconds of preparation followed by a click and ten seconds of
+waiting also succeeded. Neither elapsed time nor the total number of frames
+alone identifies a threshold. The server's internal state is unknown.
+
+Reproduce with the signed-in account (one live session per delay):
+
+```sh
+cargo run -p opendyv-app --example osd_probe -- --live --wait --wide --export --osd 10 20
+cargo run -p opendyv-app --example osd_probe -- --live --wait --wide --export --osd --context 10 20
+cargo run -p opendyv-app --example osd_probe -- --live --wait --wide --export --osd --context-only 10 20
+```
+
+`--osd` uses a snapshot of the K instructions and enables the synthetic menu
+after completion. `--on-complete` and `--nudge` explicitly send a second
+message immediately or after 20 s of silence; do not count those replies as
+spontaneous. `MATCH` checks for both numbers, not exact formatting. `OTHER`
+means neither number was found, not necessarily that the task was forgotten.
+`TIMEOUT` is the probe's observation limit, not a disconnect. Duplicating
+the task in both channels sometimes produced duplicate replies without K.
+Context-only delivery starts work without `input.accepted` and remains
+experimental. MCP now uses both channels: it appends the complete prompt to
+`session.context` after any K menu, supervision and file instructions when
+the combined context fits in 32,768 UTF-8 bytes. Otherwise it keeps the
+existing context unchanged. Either way it sends the original text event once.
+
 ## 4. DataChannel JSON Events (`SkydiveAppEvent`)
 
 ### Server -> Client
