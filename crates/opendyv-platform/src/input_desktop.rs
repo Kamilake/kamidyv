@@ -29,10 +29,10 @@ pub fn follow_input_desktop() {
     FOLLOW.store(true, Ordering::Relaxed);
 }
 
-/// `None` unless this process follows the input desktop. Otherwise whether the desktop shown now
-/// is the user's own or the UAC prompt, and not the lock screen.
-pub fn followed_desktop_is_usable() -> Option<bool> {
-    FOLLOW.load(Ordering::Relaxed).then(|| InputDesktop::open().is_some_and(|desktop| desktop.usable().is_some()))
+/// `None` unless this process follows the input desktop. Otherwise the name of the desktop shown
+/// now if it is the user's own or the UAC prompt, and not the lock screen.
+pub fn followed_desktop() -> Option<Option<String>> {
+    FOLLOW.load(Ordering::Relaxed).then(|| InputDesktop::open().and_then(|desktop| desktop.usable()))
 }
 
 struct InputDesktop(HDESK);
@@ -121,7 +121,7 @@ mod tests {
     fn the_users_desktop_is_usable_and_followed_only_on_request() {
         let desktop = InputDesktop::open().expect("run on an interactive desktop");
         assert_eq!(desktop.usable().as_deref(), Some(OWN));
-        assert_eq!(followed_desktop_is_usable(), None);
+        assert_eq!(followed_desktop(), None);
         attach_thread();
         assert!(CURRENT.with_borrow(Option::is_none));
     }

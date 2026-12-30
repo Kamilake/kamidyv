@@ -2,18 +2,19 @@ use super::*;
 
 const POLL: Duration = Duration::from_millis(50);
 
-/// Whether Skydive can see and use the desktop shown now: the session's own, or for the
+/// The desktop shown now, if Skydive can see and use it: the session's own (unnamed), or for the
 /// service's worker also the UAC prompt.
-fn active() -> Result<bool, PlatformError> {
-    if let Some(usable) = opendyv_platform::followed_desktop_is_usable() {
-        return Ok(usable);
+fn active() -> Result<Option<String>, PlatformError> {
+    if let Some(desktop) = opendyv_platform::followed_desktop() {
+        return Ok(desktop);
     }
     opendyv_platform::desktop_receives_input()
+        .map(|own| own.then(String::new))
         .map_err(|err| PlatformError::Capture(format!("cannot check Windows desktop: {err}")))
 }
 
 pub(super) async fn before_start(wait: &watch::Sender<bool>) -> Result<(), PlatformError> {
-    while !active()? {
+    while active()?.is_none() {
         if !*wait.borrow() {
             wait.send_replace(true);
         }
@@ -57,15 +58,22 @@ pub(super) fn capture_when_active<Output>(
 fn try_capture<Output>(
     wait: &watch::Sender<bool>,
     cancel: &AtomicBool,
-    mut available: impl FnMut() -> Result<bool, PlatformError>,
+    mut active: impl FnMut() -> Result<Option<String>, PlatformError>,
     mut poll: impl FnMut(),
     mut capture: impl FnMut(bool) -> Result<Output, PlatformError>,
 ) -> Result<Output, PlatformError> {
     let mut interrupted = false;
     while !cancel.load(Ordering::Acquire) {
-        if available()? {
+        if let Some(before) = active()? {
             let result = capture(interrupted);
-            if available()? || !matches!(result, Ok(_) | Err(PlatformError::Capture(_))) {
+            let after = active()?;
+            let switched = after.as_ref() != Some(&before);
+            let failed = matches!(result, Err(PlatformError::Capture(_)));
+            if after.is_some() && switched && failed {
+                poll();
+                continue;
+            }
+            if after.is_some() || !(failed || result.is_ok()) {
                 if interrupted && result.is_ok() {
                     wait.send_replace(false);
                 }
@@ -94,7 +102,7 @@ mod tests {
             let frame = try_capture(
                 &wait,
                 &AtomicBool::new(false),
-                || Ok(checks.next().unwrap()),
+                || Ok(checks.next().unwrap().then(String::new)),
                 || assert!(*paused.borrow()),
                 |resumed| {
                     assert_eq!(resumed, *paused.borrow());
@@ -107,13 +115,29 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_fails_as_the_uac_prompt_appears_is_retried_without_waiting() {
+        let (wait, paused) = watch::channel(false);
+        let mut desktops = ["Default", "Winlogon", "Winlogon", "Winlogon"].into_iter();
+        let mut frames = [Err(PlatformError::Capture("refused".into())), Ok(2)].into_iter();
+        let frame = try_capture(
+            &wait,
+            &AtomicBool::new(false),
+            || Ok(desktops.next().map(str::to_owned)),
+            || assert!(!*paused.borrow()),
+            |_| frames.next().unwrap(),
+        );
+        assert_eq!(frame.unwrap(), 2);
+        assert!(!paused.has_changed().unwrap());
+    }
+
+    #[test]
     fn inactive_start_is_cancellable_without_opening_capture() {
         let (wait, paused) = watch::channel(false);
         let cancel = AtomicBool::new(false);
         let result = try_capture::<()>(
             &wait,
             &cancel,
-            || Ok(false),
+            || Ok(None),
             || cancel.store(true, Ordering::Release),
             |_| panic!("must not capture"),
         );
@@ -127,7 +151,7 @@ mod tests {
         let result = try_capture::<()>(
             &wait,
             &AtomicBool::new(false),
-            || Ok(true),
+            || Ok(Some(String::new())),
             || panic!("must not wait"),
             |_| Err(PlatformError::Capture("invalid handle".into())),
         );
