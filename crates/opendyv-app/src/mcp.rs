@@ -663,7 +663,11 @@ async fn combine_pauses(
     }
 }
 
+/// Held by the one task that may use the desktop. Connections to a shared worker share it.
+type Desktop = Arc<tokio::sync::Mutex<()>>;
+
 struct Active {
+    desktop: Option<tokio::sync::OwnedMutexGuard<()>>,
     id: Value,
     stop: Stop,
     prompts: Arc<Elicitation>,
@@ -834,7 +838,7 @@ impl Active {
             let error = !partial && !matches!(summary.outcome, "finished" | "replied" | "idle");
             output.tool(&request_id, json!(*summary), error);
         });
-        Self { id, stop: tx, prompts, policy_slot, privacy, job }
+        Self { desktop: None, id, stop: tx, prompts, policy_slot, privacy, job }
     }
 }
 
@@ -1118,6 +1122,7 @@ impl Upkeep {
 
 struct Server {
     options: RunOptions,
+    desktop: Desktop,
     output: Output,
     elicitation: Option<bool>,
     initialized: bool,
@@ -1226,11 +1231,11 @@ impl Server {
                             Ok(args) => args,
                             Err(msg) => return output.error(id, -32602, msg),
                         };
-                        if self.active.is_some() {
+                        let Ok(desktop) = Arc::clone(&self.desktop).try_lock_owned() else {
                             return output.error(id, -32000, "Session busy");
-                        }
+                        };
                         let progress = params["_meta"].get("progressToken").filter(|t| t.is_string() || t.is_number());
-                        self.active = Some(Active::start(
+                        let mut active = Active::start(
                             id.clone(),
                             self.options.clone(),
                             args,
@@ -1238,7 +1243,9 @@ impl Server {
                             self.elicitation == Some(true),
                             output.clone(),
                             runner,
-                        ));
+                        );
+                        active.desktop = Some(desktop);
+                        self.active = Some(active);
                     }
                     _ => output.error(id, -32602, "Unknown tool or invalid arguments"),
                 }
@@ -1248,10 +1255,12 @@ impl Server {
     }
 }
 
-async fn serve<F: Future<Output = Result<()>> + 'static>(
+async fn serve_until<F: Future<Output = Result<()>> + 'static>(
     options: RunOptions,
     mut input: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    desktop: Desktop,
+    stopped: impl Future<Output = Result<()>>,
     runner: impl Fn(RunOptions, SessionHooks, Shutdown, Output) -> F,
 ) -> Result<()> {
     let (messages, mut queue) = mpsc::channel(128);
@@ -1271,6 +1280,7 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
     }
     let mut server = Server {
         options,
+        desktop,
         output,
         elicitation: None,
         initialized: false,
@@ -1289,11 +1299,12 @@ async fn serve<F: Future<Output = Result<()>> + 'static>(
         }
         Ok::<_, anyhow::Error>(())
     };
-    tokio::pin!(write);
+    tokio::pin!(write, stopped);
     let mut line = Vec::new();
     let result = loop {
         let mut bounded = (&mut input).take((MAX_LINE - line.len()) as u64);
         tokio::select! {
+            result = &mut stopped => break result,
             result = &mut write => break result,
             _ = failure.changed() => break Err(anyhow::anyhow!("MCP output queue full")),
             _ = async { server.active.as_mut().unwrap().job.as_mut().await }, if server.active.is_some() => server.active = None,
@@ -1348,20 +1359,22 @@ async fn wind_down(active: Option<Active>, doctor: Option<Job>, privacy_status: 
 }
 
 #[cfg(windows)]
-pub(super) mod local_worker;
+pub(super) mod shared_worker;
 
 async fn run_on(
     mut opts: RunOptions,
     input: impl tokio::io::AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin,
+    desktop: Desktop,
+    stopped: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     opts.pause_keys = true;
     check::refresh_in_background();
-    serve(opts, BufReader::new(input), output, session).await
+    serve_until(opts, BufReader::new(input), output, desktop, stopped, session).await
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
-    run_on(opts, tokio::io::stdin(), tokio::io::stdout()).await
+    run_on(opts, tokio::io::stdin(), tokio::io::stdout(), Desktop::default(), std::future::pending()).await
 }
 
 #[cfg(test)]
@@ -1374,6 +1387,15 @@ mod tests {
 
     use crate::runner::tests::{run_mock_commands, run_mock_stream_with_results};
     use crate::{Cli, Commands};
+
+    async fn serve<F: Future<Output = Result<()>> + 'static>(
+        options: RunOptions,
+        input: impl AsyncBufRead + Unpin,
+        writer: impl AsyncWrite + Unpin,
+        runner: impl Fn(RunOptions, SessionHooks, Shutdown, Output) -> F,
+    ) -> Result<()> {
+        serve_until(options, input, writer, Desktop::default(), std::future::pending(), runner).await
+    }
 
     fn options(flags: &[&str]) -> RunOptions {
         let Commands::Mcp(args) = Cli::try_parse_from([&["opendyv", "mcp"], flags].concat()).unwrap().command else {
@@ -1571,42 +1593,55 @@ mod tests {
         let elicit = case != "unsupported";
         let wire_results = Arc::new(Mutex::new(Vec::new()));
         let wire_results_sink = Arc::clone(&wire_results);
-        let run = serve(options(&[]), BufReader::new(input), output, move |opts, hooks, shutdown, output| {
-            let wire_results_sink = Arc::clone(&wire_results_sink);
-            async move {
-                assert!(!opts.dry_run && !opts.no_video && !opts.no_audio);
-                assert_eq!(opts.audio_source, crate::AudioSource::Silence);
-                assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
-                assert!(hooks.quiet_stdout);
-                assert_eq!(hooks.confirm.is_some(), elicit);
-                output.remember(&Credentials {
-                    access_token: SECRET.into(),
-                    account_id: Some(ACCOUNT.into()),
-                    source: AuthSource::EnvVar,
-                });
-                (hooks.observe)(SessionEvent::Log("frame-payload".into()));
-                let mut batch = if holding {
-                    let mut sleep = CommandBody::empty(CommandKind::Sleep);
-                    sleep.ms = Some(10000);
-                    vec![CommandBody::empty(CommandKind::Hold), sleep]
-                } else {
-                    let mut confirm = CommandBody::empty(CommandKind::Confirm);
-                    confirm.title = Some(format!("Allow {SECRET} {ACCOUNT}?"));
-                    vec![confirm]
-                };
-                batch.push(CommandBody::empty(CommandKind::Click));
-                batch.push(CommandBody::empty(CommandKind::TaskFinish));
-                let (executed, results) =
-                    run_mock_stream_with_results(hooks, shutdown, batch, mpsc::channel(4)).await?;
-                assert_eq!(executed.contains(&CommandKind::Click), case == "approve", "{case}");
-                if holding {
-                    assert_eq!(executed, [CommandKind::Hold, CommandKind::Sleep]);
+        let (stop_worker, stopped) = oneshot::channel();
+        let stopped = async move {
+            let _ = stopped.await;
+            Ok(())
+        };
+        let run = serve_until(
+            options(&[]),
+            BufReader::new(input),
+            output,
+            Desktop::default(),
+            stopped,
+            move |opts, hooks, shutdown, output| {
+                let wire_results_sink = Arc::clone(&wire_results_sink);
+                async move {
+                    assert!(!opts.dry_run && !opts.no_video && !opts.no_audio);
+                    assert_eq!(opts.audio_source, crate::AudioSource::Silence);
+                    assert_eq!(opts.initial_prompt.as_deref(), Some("inspect"));
+                    assert!(hooks.quiet_stdout);
+                    assert_eq!(hooks.confirm.is_some(), elicit);
+                    output.remember(&Credentials {
+                        access_token: SECRET.into(),
+                        account_id: Some(ACCOUNT.into()),
+                        source: AuthSource::EnvVar,
+                    });
+                    (hooks.observe)(SessionEvent::Log("frame-payload".into()));
+                    let mut batch = if holding {
+                        let mut sleep = CommandBody::empty(CommandKind::Sleep);
+                        sleep.ms = Some(10000);
+                        vec![CommandBody::empty(CommandKind::Hold), sleep]
+                    } else {
+                        let mut confirm = CommandBody::empty(CommandKind::Confirm);
+                        confirm.title = Some(format!("Allow {SECRET} {ACCOUNT}?"));
+                        vec![confirm]
+                    };
+                    batch.push(CommandBody::empty(CommandKind::Click));
+                    batch.push(CommandBody::empty(CommandKind::TaskFinish));
+                    let (executed, results) =
+                        run_mock_stream_with_results(hooks, shutdown, batch, mpsc::channel(4)).await?;
+                    assert_eq!(executed.contains(&CommandKind::Click), case == "approve", "{case}");
+                    if holding {
+                        assert_eq!(executed, [CommandKind::Hold, CommandKind::Sleep]);
+                    }
+                    *wire_results_sink.lock().unwrap() = results;
+                    Ok(())
                 }
-                *wire_results_sink.lock().unwrap() = results;
-                Ok(())
-            }
-        });
+            },
+        );
         let drive = async {
+            let mut stop_worker = Some(stop_worker);
             let capabilities = if elicit { json!({"elicitation":{}}) } else { json!({}) };
             send(&mut client,json!({"method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18","capabilities":capabilities}})).await;
             assert_eq!(read(&mut lines).await["id"], 1);
@@ -1623,7 +1658,7 @@ mod tests {
                 if message["id"] == "task" {
                     let outcome = match case {
                         "approve" => "finished",
-                        "cancel" | "eof" | "hold-cancel" | "hold-eof" => "cancelled",
+                        "cancel" | "eof" | "hold-cancel" | "hold-eof" | "service" | "hold-service" => "cancelled",
                         "timeout" => "timeout",
                         _ => "denied",
                     };
@@ -1644,6 +1679,10 @@ mod tests {
                 }
                 assert!(!interrupted);
                 interrupted = true;
+                if case.ends_with("service") {
+                    stop_worker.take().unwrap().send(()).unwrap();
+                    continue;
+                }
                 if case.ends_with("eof") {
                     client.shutdown().await.unwrap();
                     continue;
@@ -1675,7 +1714,9 @@ mod tests {
         };
         let (result, ()) = timeout(Duration::from_secs(4), async { tokio::join!(run, drive) }).await.unwrap();
         result.unwrap();
-        if !holding && !matches!(case, "cancel" | "eof" | "timeout") {
+        if case == "service" {
+            assert!(wire_results.lock().unwrap().is_empty(), "service shutdown is not a denied confirmation");
+        } else if !holding && !matches!(case, "cancel" | "eof" | "timeout") {
             let results = wire_results.lock().unwrap().clone();
             let wire: Value = serde_json::from_slice(
                 &opendyv_protocol::ClientEvent::command_results(results).to_wire_bytes().unwrap(),
@@ -1710,7 +1751,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_interrupts_elicitation_and_releases_held_input() {
-        for case in ["cancel", "eof", "timeout", "hold-cancel", "hold-eof"] {
+        for case in ["cancel", "eof", "timeout", "hold-cancel", "hold-eof", "service", "hold-service"] {
             exercise(case).await;
         }
     }

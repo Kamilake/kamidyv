@@ -250,9 +250,6 @@ impl AudioSource {
 
 #[derive(Debug, clap::Args)]
 struct McpArgs {
-    #[cfg(windows)]
-    #[arg(long, help = "Serve MCP in a private child process over local Windows named pipes (experimental)")]
-    local_worker: bool,
     #[arg(long, help = "Send every captured frame instead of adapting to desktop activity")]
     fixed_fps: bool,
     #[arg(long, conflicts_with = "no_audio", help = "Alias for --audio-source microphone")]
@@ -526,8 +523,19 @@ async fn main() -> Result<ExitCode> {
         privacy.check_profile()?;
     }
     if !matches!(command, Commands::Update(_)) {
+        #[cfg(windows)]
+        let log = match &command {
+            Commands::Service { action } => service::log_file(action.as_ref()),
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let log: Option<std::fs::File> = None;
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+        let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
+        match log {
+            Some(file) => subscriber.with_ansi(false).with_writer(std::sync::Mutex::new(file)).init(),
+            None => subscriber.with_writer(std::io::stderr).init(),
+        }
     }
 
     match &command {
@@ -577,7 +585,7 @@ async fn main() -> Result<ExitCode> {
         },
         Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
         #[cfg(windows)]
-        Commands::Mcp(args) => mcp::local_worker::run(args.local_worker, args.into()).await?,
+        Commands::Mcp(args) => mcp::shared_worker::run(args.into()).await?,
         #[cfg(not(windows))]
         Commands::Mcp(args) => mcp::run(args.into()).await?,
         Commands::Procedure(command) => procedure::cli::run(command).await?,

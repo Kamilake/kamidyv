@@ -15,6 +15,9 @@ use tokio::time::timeout;
 const TOKEN: &str = "synthetic-mcp-token";
 const ACCOUNT: &str = "synthetic-mcp-account";
 const WAIT: Duration = Duration::from_secs(15);
+const WORKER_PIPE: &str = "OPENDYV_WORKER_PIPE";
+/// Keeps a test off the service that may be installed on this computer.
+const STANDALONE: &str = "";
 
 fn ready(id: &str, kind: CommandKind) -> CommandUpdate {
     let mut command = CommandBody::empty(kind);
@@ -63,16 +66,29 @@ impl Client {
     }
 
     async fn launch(explicit_off: bool, video: bool) -> Self {
-        Self::launch_with(explicit_off, video, &[]).await
+        Self::launch_with(explicit_off, video, STANDALONE).await
     }
 
-    async fn launch_with(explicit_off: bool, video: bool, extra: &[&str]) -> Self {
+    async fn launch_with(explicit_off: bool, video: bool, worker: &str) -> Self {
+        Self::spawn(explicit_off, video, Some(worker), true).await
+    }
+
+    /// Without a `worker`, uses the installed service and the user's own credentials.
+    async fn spawn(explicit_off: bool, video: bool, worker: Option<&str>, dry_run: bool) -> Self {
         let peer = MockPeer::new();
         let answerer = Arc::new(RecordingAnswerer { peer: peer.clone(), context: Mutex::default() });
         let server = MockServer::start(MockConfig { answerer: answerer.clone(), ..Default::default() }).await.unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
-        cmd.args(["mcp", "--dry-run", "--no-ice-servers", "--signaling-url", &server.signaling_url()]);
-        cmd.args(extra);
+        cmd.args(["mcp", "--no-ice-servers", "--signaling-url", &server.signaling_url()]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        match worker {
+            Some(pipe) => {
+                cmd.env(WORKER_PIPE, pipe).env("OPENDYV_ACCESS_TOKEN", TOKEN).env("OPENDYV_ACCOUNT_ID", ACCOUNT)
+            }
+            None => cmd.env_remove(WORKER_PIPE).env_remove("OPENDYV_ACCESS_TOKEN").env_remove("OPENDYV_ACCOUNT_ID"),
+        };
         if !video {
             cmd.arg("--no-video");
         }
@@ -80,8 +96,6 @@ impl Client {
             cmd.arg("--no-audio");
         }
         let mut child = cmd
-            .env("OPENDYV_ACCESS_TOKEN", TOKEN)
-            .env("OPENDYV_ACCOUNT_ID", ACCOUNT)
             .env_remove("MYDIVE_ACCESS_TOKEN")
             .env_remove("MYDIVE_ACCOUNT_ID")
             .env_remove("DISPLAY")
@@ -257,11 +271,11 @@ async fn stdio_lists_the_tools_and_rejects_overrides_before_connecting() {
 
 #[tokio::test]
 async fn default_audio_silence_progress_and_dry_run_confirmation_until_task_finish() {
-    check_task_finish(&[]).await;
+    check_task_finish(STANDALONE).await;
 }
 
-async fn check_task_finish(extra: &[&str]) {
-    let mut client = Client::launch_with(false, false, extra).await;
+async fn check_task_finish(worker: &str) {
+    let mut client = Client::launch_with(false, false, worker).await;
     client.call(10, json!({"prompt":"/quit"})).await;
     let prompt = client.peer.wait_for_received(1, WAIT).await.unwrap();
     assert_eq!(client.answerer.context.lock().unwrap().as_deref(), Some("/quit"));
@@ -419,6 +433,85 @@ async fn the_k_menu_visits_every_display_and_sends_the_answer() {
     client.finish().await;
 }
 
+#[cfg(windows)]
+mod task_manager {
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowRect, WindowFromPoint,
+    };
+    use windows::core::w;
+
+    fn window() -> HWND {
+        // SAFETY: the class name is static.
+        unsafe { FindWindowW(w!("TaskManagerWindow"), None) }.expect("open Task Manager first")
+    }
+
+    /// An empty spot of the title bar, left of the caption buttons, in screen pixels.
+    pub fn title_bar() -> (i32, i32) {
+        let (window, mut area) = (window(), RECT::default());
+        // SAFETY: `area` is writable, and the other arguments are plain values.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            GetWindowRect(window, &mut area).unwrap();
+            let dip = |length: i32| length * GetDpiForWindow(window) as i32 / 96;
+            let at = POINT { x: area.right - dip(260), y: area.top + dip(24) };
+            assert_eq!(GetAncestor(WindowFromPoint(at), GA_ROOT), window, "another window covers Task Manager");
+            (at.x, at.y)
+        }
+    }
+
+    pub fn is_foreground() -> bool {
+        // SAFETY: takes no arguments.
+        unsafe { GetForegroundWindow() == window() }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "clicks the title bar of a running elevated Task Manager; needs the Kamidyv service"]
+async fn the_installed_worker_clicks_task_manager_but_a_standalone_run_cannot() {
+    let (x, y) = task_manager::title_bar();
+    assert!(!task_manager::is_foreground(), "focus another window first");
+    let mut displays = opendyv_platform::list_displays().unwrap();
+    displays.sort_by_key(|display| (display.x, display.y));
+    let primary = displays.iter().position(|display| display.is_primary).unwrap();
+    let inside = |at: i32, start: i32, size: u32| (start..start + size as i32).contains(&at);
+    let view = displays.iter().position(|d| inside(x, d.x, d.width) && inside(y, d.y, d.height)).unwrap();
+
+    for (path, worker) in [("standalone", Some(STANDALONE)), ("service", None)] {
+        let mut client = Client::spawn(true, true, worker, false).await;
+        let call = json!({"name":"skydive_task","arguments":{"prompt":"test"}});
+        client.send(json!({"id":10,"method":"tools/call","params":call})).await;
+        client.peer.wait_for_received(1, WAIT).await.unwrap();
+        let mut picture = client.picture_of(&displays[primary]).await;
+        if view != primary {
+            let (bx, by) = ((picture.0 * 0.97).min(picture.0 - 28.0), picture.1 / 2.0);
+            let height = 44.0 + (displays.len() as f64 + 2.0) * 58.0 + 10.0;
+            let top = (by - height / 2.0).clamp(10.0, (picture.1 - height - 10.0).max(10.0));
+            let row = (bx - 240.0, top + 44.0 + view as f64 * 58.0 + 25.0);
+            let menu = [(bx, by), row].map(|(x, y)| json!({"type":"click","x":x,"y":y}));
+            assert_eq!(client.batch(1, &menu).await, ["succeeded"; 2]);
+            picture = client.picture_of(&displays[view]).await;
+        }
+        let display = &displays[view];
+        let at = (
+            f64::from(x - display.x) * picture.0 / f64::from(display.width),
+            f64::from(y - display.y) * picture.1 / f64::from(display.height),
+        );
+        let click = client.batch(2, &[json!({"type":"click","x":at.0,"y":at.1})]).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let focused = task_manager::is_foreground();
+        eprintln!("{path}: click reported {click:?}, Task Manager took the focus: {focused}");
+        client.batch(3, &[json!({"type":"task.finish"})]).await;
+        assert_eq!(client.response(10).await["result"]["structuredContent"]["outcome"], "finished");
+        client.finish().await;
+        assert_eq!(focused, path == "service", "{path}");
+    }
+}
+
 #[tokio::test]
 async fn peer_disconnect_cancels_without_a_protocol_close_reason() {
     let mut client = Client::start(true).await;
@@ -467,13 +560,83 @@ async fn server_error_close_safety_and_terminal_commands() {
 
 #[tokio::test]
 async fn busy_ping_doctor_cancel_timeout_and_eof_during_command() {
-    check_task_shutdown(&[]).await;
+    check_task_shutdown(STANDALONE).await;
+}
+
+#[cfg(windows)]
+struct Worker {
+    child: Child,
+    pipe: String,
+}
+
+#[cfg(windows)]
+impl Worker {
+    fn start() -> Self {
+        let pipe = format!(r"\\.\pipe\opendyv-test-{}", uuid::Uuid::new_v4());
+        let child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+            .args(["service", "worker"])
+            .env(WORKER_PIPE, &pipe)
+            .env("OPENDYV_ACCESS_TOKEN", TOKEN)
+            .env("OPENDYV_ACCOUNT_ID", ACCOUNT)
+            .env_remove("MYDIVE_ACCESS_TOKEN")
+            .env_remove("MYDIVE_ACCOUNT_ID")
+            .env("RUST_LOG", "warn")
+            .env("OPENDYV_NO_UPDATE_CHECK", "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Self { child, pipe }
+    }
 }
 
 #[cfg(windows)]
 #[tokio::test]
-async fn local_worker_closes_the_session_when_stdout_breaks() {
-    let mut client = Client::launch_with(true, false, &["--local-worker"]).await;
+async fn one_worker_serves_every_proxy_but_only_one_task_at_a_time() {
+    let mut worker = Worker::start();
+    let mut first = Client::launch_with(true, false, &worker.pipe).await;
+    let mut second = Client::launch_with(true, false, &worker.pipe).await;
+    first.call(10, json!({"prompt":"first"})).await;
+    first.peer.wait_for_received(1, WAIT).await.unwrap();
+    second.call(9, json!({"prompt":"second"})).await;
+    assert_eq!(second.response(9).await["error"]["message"], "Session busy");
+    second.send(json!({"id":11,"method":"ping"})).await;
+    assert_eq!(second.response(11).await["result"], json!({}));
+    assert_eq!(second.peer.observation().answered, 0);
+    drop(first.child.stdin.take());
+    first.task_result("cancelled").await;
+    first.finish().await;
+
+    second.call(10, json!({"prompt":"second"})).await;
+    second.peer.wait_for_received(1, WAIT).await.unwrap();
+    second.child.kill().await.unwrap();
+    second.peer.wait_until(WAIT, |obs| obs.channel_closed).await.unwrap();
+    assert!(worker.child.try_wait().unwrap().is_none(), "a lost proxy stopped the worker");
+    check_task_finish(&worker.pipe).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_worker_refuses_a_client_with_its_own_credentials() {
+    let worker = Worker::start();
+    let output = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+        .args(["mcp", "--dry-run", "--no-video"])
+        .env(WORKER_PIPE, &worker.pipe)
+        .env("OPENDYV_ACCESS_TOKEN", "synthetic-other-token")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(WAIT, output).await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(stderr.contains("OPENDYV_ACCESS_TOKEN") && !stderr.contains("synthetic-other-token"), "{stderr}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_broken_stdout_closes_the_workers_session() {
+    let worker = Worker::start();
+    let mut client = Client::launch_with(true, false, &worker.pipe).await;
     client.call(10, json!({"prompt":"test"})).await;
     client.peer.wait_for_received(1, WAIT).await.unwrap();
     drop(client.lines);
@@ -487,10 +650,11 @@ async fn local_worker_closes_the_session_when_stdout_breaks() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn local_worker_propagates_an_oversized_request_error_with_stdin_open() {
+async fn an_oversized_request_ends_the_proxy_with_stdin_open() {
+    let worker = Worker::start();
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
-        .args(["mcp", "--local-worker", "--dry-run", "--no-video", "--no-audio"])
-        .env("OPENDYV_NO_UPDATE_CHECK", "1")
+        .args(["mcp", "--dry-run", "--no-video", "--no-audio"])
+        .env(WORKER_PIPE, &worker.pipe)
         .env("OPENDYV_ACCESS_TOKEN", TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -503,19 +667,20 @@ async fn local_worker_propagates_an_oversized_request_error_with_stdin_open() {
     let output = timeout(WAIT, child.wait_with_output()).await.unwrap().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("MCP message too large"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Kamidyv worker"));
 }
 
 #[cfg(windows)]
 #[tokio::test]
-async fn local_worker_preserves_progress_results_and_shutdown() {
-    check_task_finish(&["--local-worker"]).await;
-    check_task_shutdown(&["--local-worker"]).await;
+async fn a_shared_worker_preserves_progress_results_and_shutdown() {
+    let worker = Worker::start();
+    check_task_finish(&worker.pipe).await;
+    check_task_shutdown(&worker.pipe).await;
 }
 
-async fn check_task_shutdown(extra: &[&str]) {
+async fn check_task_shutdown(worker: &str) {
     for end in ["cancelled", "timeout", "eof"] {
-        let mut client = Client::launch_with(true, false, extra).await;
+        let mut client = Client::launch_with(true, false, worker).await;
         let mut args = json!({"prompt":"test"});
         if end == "timeout" {
             args["timeout_secs"] = json!(3.5);
@@ -579,6 +744,7 @@ async fn auth_failure_redacts_local_and_environment_credentials_before_connect()
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
         .args(["mcp", "--dry-run", "--no-video", "--no-ice-servers"])
+        .env(WORKER_PIPE, STANDALONE)
         .env("CODEX_HOME", home.path())
         .env_remove("OPENDYV_ACCESS_TOKEN")
         .env("OPENDYV_ACCOUNT_ID", "alternate-account")
@@ -669,6 +835,7 @@ async fn persisted_profile_cli_flags_mcp_restrictions_and_privacy_status_end_to_
             "--deny-hotkeys",
             "ctrl+q",
         ])
+        .env(WORKER_PIPE, STANDALONE)
         .env("OPENDYV_CONFIG_DIR", config_dir.path())
         .env("OPENDYV_ACCESS_TOKEN", TOKEN)
         .env("OPENDYV_ACCOUNT_ID", ACCOUNT)
@@ -942,6 +1109,7 @@ async fn mcp_rejects_conflicting_spotlight_and_unusable_preferences_fail_closed(
             "--spotlight",
             "0,0,0.5,1",
         ])
+        .env(WORKER_PIPE, STANDALONE)
         .env("OPENDYV_CONFIG_DIR", config_dir.path())
         .env("OPENDYV_ACCESS_TOKEN", TOKEN)
         .env("OPENDYV_ACCOUNT_ID", ACCOUNT)

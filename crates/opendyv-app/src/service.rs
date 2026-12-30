@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use tokio::sync::oneshot;
 use windows_service::service::{
     Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
@@ -13,12 +12,12 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 
-mod control;
-pub(crate) use control::Connection;
+mod desktop;
 
 const NAME: &str = "Kamidyv";
-const DISPLAY: &str = "Kamidyv MCP Coordinator";
+const DISPLAY: &str = "Kamidyv Desktop Worker";
 const TRANSITION: Duration = Duration::from_secs(30);
+const WATCH: Duration = Duration::from_millis(500);
 
 define_windows_service!(dispatch, service_main);
 
@@ -30,10 +29,25 @@ pub enum Action {
     Uninstall,
     #[command(about = "Start the installed service")]
     Start,
-    #[command(about = "Stop the service and disconnect its workers")]
+    #[command(about = "Stop the service and its worker, cancelling any task")]
     Stop,
     #[command(about = "Query the Windows service without starting it")]
     Status,
+    #[command(hide = true)]
+    Worker {
+        #[arg(long)]
+        service_pid: Option<u32>,
+    },
+}
+
+/// The service and its worker have no console, so they log beside the binary.
+pub fn log_file(action: Option<&Action>) -> Option<std::fs::File> {
+    let name = match action {
+        None => "service.log",
+        Some(Action::Worker { service_pid: Some(_) }) => "worker.log",
+        Some(_) => return None,
+    };
+    std::fs::File::create(std::env::current_exe().ok()?.with_file_name(name)).ok()
 }
 
 fn open(access: ServiceAccess) -> Result<Option<Service>> {
@@ -47,18 +61,30 @@ fn open(access: ServiceAccess) -> Result<Option<Service>> {
     }
 }
 
-pub async fn connect() -> Result<Option<Connection>> {
-    let Some(service) = open(ServiceAccess::empty())? else { return Ok(None) };
-    let state = service.query_status()?;
-    match state.current_state {
-        ServiceState::Stopped => Ok(None),
-        ServiceState::Running => {
-            let pid = state.process_id.filter(|pid| *pid != 0).context("missing Kamidyv service PID")?;
-            let connection = control::connect(pid).await.context("cannot connect to Kamidyv service")?;
-            Ok(Some(connection))
+/// Whether MCP has to use the worker. An installed service that is down is an error, because
+/// running with the user's own rights instead would silently lose elevated windows.
+pub fn in_use() -> Result<bool> {
+    let Some(service) = open(ServiceAccess::empty())? else { return Ok(false) };
+    let state = service.query_status()?.current_state;
+    ensure!(
+        matches!(state, ServiceState::Running | ServiceState::StartPending),
+        "the {NAME} service is installed but {state:?}; start it, or uninstall it to run MCP without it"
+    );
+    Ok(true)
+}
+
+async fn worker(service_pid: Option<u32>) -> Result<()> {
+    let Some(pid) = service_pid else {
+        return crate::mcp::shared_worker::work(std::future::pending()).await;
+    };
+    desktop::ensure_elevated_desktop()?;
+    let service = open(ServiceAccess::empty())?.context("the service is not installed")?;
+    let stopped = async {
+        while service.query_status().is_ok_and(|status| status.process_id == Some(pid)) {
+            tokio::time::sleep(WATCH).await;
         }
-        other => anyhow::bail!("Kamidyv service is {other:?}; retry when it is running or stopped"),
-    }
+    };
+    crate::mcp::shared_worker::work(stopped).await
 }
 
 fn registration(exe: PathBuf, program_files: &Path) -> Result<ServiceInfo> {
@@ -75,7 +101,8 @@ fn registration(exe: PathBuf, program_files: &Path) -> Result<ServiceInfo> {
         executable_path: exe,
         launch_arguments: vec!["service".into()],
         dependencies: Vec::new(),
-        account_name: Some(r"NT AUTHORITY\LocalService".into()),
+        // LocalSystem, the only account that may take a signed-in user's token.
+        account_name: None,
         account_password: None,
     })
 }
@@ -143,6 +170,9 @@ pub async fn run(action: Option<Action>) -> Result<()> {
             println!("{NAME}: installed and running");
             return Ok(());
         }
+        Action::Worker { service_pid } => {
+            return worker(service_pid).await.inspect_err(|err| tracing::error!("Worker failed: {err:#}"));
+        }
     };
     let Some(service) = open(access)? else {
         ensure!(matches!(action, Action::Status | Action::Uninstall), "{NAME} is not installed");
@@ -181,36 +211,27 @@ fn status(state: ServiceState, exit_code: ServiceExitCode) -> ServiceStatus {
 }
 
 fn service_main(_: Vec<OsString>) {
-    let (stop, stopped) = oneshot::channel();
-    let mut stop = Some(stop);
+    let (stop, stopped) = std::sync::mpsc::channel();
     let handler = move |event| match event {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            if let Some(stop) = stop.take() {
-                let _ = stop.send(());
-            }
+            let _ = stop.send(());
             ServiceControlHandlerResult::NoError
         }
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let Ok(handle) = service_control_handler::register(NAME, handler) else { return };
-    let report = |state| handle.set_service_status(status(state, ServiceExitCode::Win32(0)));
-    let run = || -> Result<()> {
-        report(ServiceState::StartPending)?;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async {
-            let listener = control::listen(std::process::id(), true)?;
-            report(ServiceState::Running)?;
-            let result = control::serve(listener, stopped).await;
-            report(ServiceState::StopPending)?;
-            result
-        })
+    let report = |state| {
+        if let Err(err) = handle.set_service_status(status(state, ServiceExitCode::Win32(0))) {
+            tracing::warn!("Cannot report {state:?}: {err}");
+        }
     };
-    let code = match run() {
-        Ok(()) => ServiceExitCode::Win32(0),
-        Err(_) => ServiceExitCode::ServiceSpecific(1),
-    };
-    let _ = handle.set_service_status(status(ServiceState::Stopped, code));
+    report(ServiceState::Running);
+    let worker = desktop::supervise(&stopped);
+    // The worker winds down once it sees this state, and dropping it waits for that.
+    report(ServiceState::StopPending);
+    drop(worker);
+    report(ServiceState::Stopped);
 }
 
 #[cfg(test)]
@@ -218,14 +239,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registration_uses_a_dedicated_local_service_binary() {
+    fn registration_runs_a_program_files_binary_as_local_system() {
         let root = Path::new(r"C:\Program Files");
         assert!(registration(PathBuf::from(r"C:\Temp\kamidyv.exe"), root).is_err());
         let info = registration(root.join(r"Kamidyv\kamidyv.exe"), root).unwrap();
         assert_eq!(info.start_type, ServiceStartType::AutoStart);
         assert_eq!(info.service_type, ServiceType::OWN_PROCESS);
-        assert_eq!(info.account_name, Some(r"NT AUTHORITY\LocalService".into()));
+        assert_eq!(info.account_name, None);
         assert_eq!(info.launch_arguments, [OsString::from("service")]);
+    }
+
+    #[test]
+    fn a_worker_without_administrator_rights_refuses_to_serve() {
+        // An elevated test run has nothing to refuse.
+        if let Err(err) = desktop::ensure_elevated_desktop() {
+            assert!(err.to_string().contains("not elevated"), "{err}");
+        }
     }
 
     #[test]

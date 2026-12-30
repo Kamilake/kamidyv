@@ -1059,11 +1059,17 @@ opendyv procedure verify procedure.json --bindings live.json
 
 ### `opendyv service` (Windows)
 
-The optional **Kamidyv** service runs under `LocalService` and starts at boot.
-It coordinates the lifetime of MCP connections using a local control pipe.
-It does not receive MCP messages, credentials or video. The MCP proxy still
-starts the worker in the caller's session with the caller's permissions.
-This does not enable elevated input or change secure desktop behavior.
+The optional **Kamidyv** service lets Skydive use elevated windows, such as
+Task Manager, without a UAC prompt each time an MCP client starts. It runs as
+`LocalSystem` from boot and only keeps one worker running in the active
+desktop session, with the signed-in user's administrator token. That user has
+to be an administrator. Every `opendyv mcp` process connects to this worker,
+which does all the capture and input.
+
+Any program in a signed-in desktop session can connect to the worker and so
+control the desktop with administrator rights. There is no further
+authentication yet. The worker still waits at the UAC secure desktop and the
+lock screen.
 
 Place the standalone executable in the administrator-managed `Kamidyv`
 directory directly under Program Files. The installer registers the current
@@ -1075,13 +1081,13 @@ PowerShell for changes; `status` also works in a regular terminal.
 & "$env:ProgramFiles\Kamidyv\opendyv.exe" service status
 ```
 
-`service install` registers and starts the service. `service stop` closes
-its control connections, causing attached proxies to cancel active tasks,
-drain their final replies and exit. `service start` enables coordination for
-new MCP processes. Restart existing MCP clients to switch modes.
+`service install` registers and starts the service. `service stop` also stops
+the worker, which cancels the active task and sends its final reply first.
+Restart MCP clients after installing, starting or removing the service.
 `service uninstall` stops the service and removes its registration, not its
-files. The bare `service` command is the Windows Service Control Manager
-entry point, not a console daemon.
+files. The service and the worker write `service.log` and `worker.log` beside
+the binary, starting over each time. The bare `service` command is the Windows
+Service Control Manager entry point, not a console daemon.
 
 ### `opendyv mcp`
 
@@ -1099,21 +1105,14 @@ registration also shares your screen with Skydive during each task.
 claude mcp add opendyv-live -- opendyv mcp
 ```
 
-On Windows, `opendyv mcp` checks the Kamidyv service once at startup. If it
-is missing or stopped, MCP runs in one process as before. If it is running,
-the proxy verifies the control pipe's server PID against Windows and checks
-the protocol version. Connection or verification errors fail startup.
-`opendyv mcp --local-worker` forces two processes without service discovery.
-The stdio proxy starts one child with the same user, privileges,
-working directory and MCP flags. It forwards requests and responses over two
-local named pipes. Closing stdin ends the task as usual and lets the worker
-send its final response before both processes exit. This experimental option
-does not install a service, elevate permissions or change UAC behavior.
-To try it without screen sharing, audio or input:
-
-```powershell
-opendyv mcp --local-worker --dry-run --no-video --no-audio
-```
+On Windows, `opendyv mcp` runs in one process unless the
+[Kamidyv service](#opendyv-service-windows) is installed. With the service, it
+only passes messages between stdio and the shared worker, and fails to start
+if the service is stopped or no worker is running. Each client keeps its own
+flags, but the desktop runs one task at a time, so a second client gets
+`Session busy`. The worker reads credentials and settings from the user
+environment. It refuses a client that sets variables such as
+`OPENDYV_ACCESS_TOKEN` or `OPENDYV_CONFIG_DIR` differently.
 
 The server takes the [session flags for run](#opendyv-run-prompt) except
 for procedure recording and `--audit-window-titles`, and the
