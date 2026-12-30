@@ -71,7 +71,7 @@ impl Notebook {
         self.entries.len()
     }
 
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.entries.get(self.index).map_or_else(|| self.draft != Note::default(), |saved| *saved != self.draft)
     }
 
@@ -164,43 +164,48 @@ impl Notebook {
         Route::Handled
     }
 
-    pub(super) fn input(&mut self, cmd: &CommandBody, page: &mut Page, area: Area) -> Route {
-        let key = cmd.key.as_deref().or(cmd.character.as_deref()).unwrap_or_default().to_ascii_lowercase();
-        let insert = match cmd.kind {
-            CommandKind::Text => cmd.text.as_deref().unwrap_or_default(),
-            CommandKind::Press if matches!(key.as_str(), "enter" | "return") => "\n",
-            CommandKind::Press if key == "backspace" => "",
-            CommandKind::Press if matches!(key.as_str(), "escape" | "esc") => {
-                *page = Page::Closed;
-                self.selected = false;
-                return Route::Handled;
-            }
-            CommandKind::Hotkey if cmd.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("ctrl+a")) => {
-                self.selected = true;
-                return Route::Handled;
-            }
-            CommandKind::Scroll => {
-                let delta = cmd.dy.unwrap_or_default();
-                let (_, _, lines, rows) = self.layout(area);
-                let last = lines.len().saturating_sub(rows);
-                self.scroll = self.scroll.min(last);
-                if delta < 0.0 {
-                    self.scroll = self.scroll.saturating_sub(3);
-                } else if delta > 0.0 {
-                    self.scroll = (self.scroll + 3).min(last);
-                }
-                return Route::Handled;
-            }
-            _ => return Route::Refused("unsupported_key"),
-        };
-        let mut updated = if self.selected { String::new() } else { self.draft.text.clone() };
-        if cmd.kind == CommandKind::Press && key == "backspace" {
-            updated.pop();
+    pub(super) fn select_all(&mut self, selected: bool) {
+        self.selected = selected;
+    }
+
+    pub(super) fn selected(&self) -> bool {
+        self.selected
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.draft.text
+    }
+
+    /// Scrolls by `lines`, down if positive.
+    pub(super) fn scroll(&mut self, area: Area, lines: isize) {
+        let (_, start, all, rows) = self.layout(area);
+        self.scroll = start.saturating_add_signed(lines).min(all.len().saturating_sub(rows));
+    }
+
+    pub(super) fn save_and_close(&mut self, page: &mut Page) -> Route {
+        let result = self.save();
+        if result == Route::Handled {
+            *page = Page::Closed;
         }
-        if updated.len() + insert.len() > MAX_BYTES {
+        result
+    }
+
+    pub(super) fn insert(&mut self, text: &str) -> Route {
+        let mut updated = if self.selected { String::new() } else { self.draft.text.clone() };
+        updated.push_str(text);
+        self.replace(updated)
+    }
+
+    pub(super) fn erase(&mut self, word: bool) -> Route {
+        let mut updated = if self.selected { String::new() } else { self.draft.text.clone() };
+        erase(&mut updated, word);
+        self.replace(updated)
+    }
+
+    fn replace(&mut self, updated: String) -> Route {
+        if updated.len() > MAX_BYTES {
             return Route::Refused("note_too_long");
         }
-        updated.push_str(&insert.replace("\r\n", "\n"));
         if self.sensitive(&updated) {
             return Route::Refused("sensitive_note");
         }

@@ -31,6 +31,7 @@ const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: usize = 8 * MAX_EVENT_BYTES;
 const MAX_MCP_PRIVACY_ITEMS: usize = 64;
 const MAX_STEPS: usize = 64;
+const MAX_TRACE_EVENTS: usize = 512;
 const MAX_STEP_FAILURES: usize = 8;
 const MAX_APPROVALS: usize = 32;
 const MAX_REPORT_CHARS: usize = 500;
@@ -89,6 +90,7 @@ fn tools() -> Value {
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
                  "description":format!("The encoded Skydive event must fit in {MAX_EVENT_BYTES} bytes.")},
              "timeout_secs":{"type":"number","exclusiveMinimum":0},
+             "trace":{"type":"boolean","description":"Include a bounded timeline of command types and outcomes without input text."},
              "privacy":{"type":"object","properties":privacy_properties,"additionalProperties":false}
          },"required":["prompt"],"additionalProperties":false}}
     ]})
@@ -96,6 +98,7 @@ fn tools() -> Value {
 
 struct TaskArgs {
     prompt: String,
+    trace: bool,
     deadline: Option<Instant>,
     mcp_edits: Vec<PolicyEdit>,
 }
@@ -226,11 +229,13 @@ fn parse_mcp_privacy(value: &Value) -> Result<Vec<PolicyEdit>, &'static str> {
 
 impl TaskArgs {
     fn parse(args: &Value) -> Result<Self, &'static str> {
-        const EXPECTED: &str = "Expected prompt, optional positive timeout_secs, and optional privacy restrictions";
+        const EXPECTED: &str =
+            "Expected prompt, optional positive timeout_secs, boolean trace and privacy restrictions";
         let obj = args.as_object().ok_or(EXPECTED)?;
-        if obj.keys().any(|key| !matches!(key.as_str(), "prompt" | "timeout_secs" | "privacy")) {
+        if obj.keys().any(|key| !matches!(key.as_str(), "prompt" | "timeout_secs" | "privacy" | "trace")) {
             return Err(EXPECTED);
         }
+        let trace = obj.get("trace").unwrap_or(&Value::Bool(false)).as_bool().ok_or(EXPECTED)?;
         let prompt = obj.get("prompt").and_then(Value::as_str).ok_or(EXPECTED)?;
         if prompt.trim().is_empty() || prompt.len() > MAX_EVENT_BYTES {
             return Err(EXPECTED);
@@ -251,7 +256,7 @@ impl TaskArgs {
             None => Vec::new(),
             Some(privacy) => parse_mcp_privacy(privacy)?,
         };
-        Ok(Self { prompt: prompt.into(), deadline, mcp_edits })
+        Ok(Self { prompt: prompt.into(), trace, deadline, mcp_edits })
     }
 }
 
@@ -395,8 +400,61 @@ struct Step {
     failures: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct TaskTrace {
+    #[serde(skip)]
+    start: Instant,
+    elapsed_ms: u64,
+    omitted: usize,
+    events: VecDeque<Value>,
+}
+
+impl TaskTrace {
+    fn new() -> Self {
+        Self { start: Instant::now(), elapsed_ms: 0, omitted: 0, events: VecDeque::new() }
+    }
+
+    fn record(&mut self, event: &SessionEvent) {
+        let item = match event {
+            SessionEvent::Action { seq, kind, .. } => json!({"seq":seq,"start":command_kind_label(kind)}),
+            SessionEvent::CommandResult { seq, kind, ok, error, .. } => {
+                let mut result = json!({"seq":seq,"end":command_kind_label(kind),"ok":ok});
+                if let Some(
+                    reason @ ("skipped after display switch"
+                    | "skipped after earlier command failure"
+                    | "skipped after failed confirmation"
+                    | "skipped after task finish"
+                    | "command cancelled"),
+                ) = error.as_deref()
+                {
+                    result["reason"] = json!(reason);
+                }
+                result
+            }
+            SessionEvent::Connected => json!({"event":"connected"}),
+            SessionEvent::Paused(paused) => json!({"paused":paused}),
+            SessionEvent::Status(_) => json!({"event":"status"}),
+            SessionEvent::Answer(_) => json!({"event":"answer"}),
+            SessionEvent::TaskFinished { .. } => json!({"event":"task.finish"}),
+            _ => return,
+        };
+        self.push(item);
+    }
+
+    fn push(&mut self, mut item: Value) {
+        item["ms"] = json!(self.start.elapsed().as_millis());
+        if self.events.len() == MAX_TRACE_EVENTS {
+            self.events.pop_front();
+            self.omitted += 1;
+        }
+        self.events.push_back(item);
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<TaskTrace>,
     #[serde(skip)]
     progress: u64,
     outcome: &'static str,
@@ -542,6 +600,9 @@ impl Summary {
     }
 
     fn event(&mut self, event: SessionEvent, tx: &Stop) -> Option<String> {
+        if let Some(trace) = &mut self.trace {
+            trace.record(&event);
+        }
         Some(match event {
             SessionEvent::Connected => "connected".into(),
             SessionEvent::Paused(true) => {
@@ -691,7 +752,15 @@ impl Active {
         let idle_limit = opts.idle_finish;
         let (reply, mut reply_rx) = watch::channel(IdleClock::Unarmed);
         let prompts = Arc::new(Elicitation::default());
-        let summary = Arc::new(Mutex::new(Summary::default()));
+        let summary = Arc::new(Mutex::new(Summary { trace: args.trace.then(TaskTrace::new), ..Summary::default() }));
+        if args.trace {
+            let summary = summary.clone();
+            opts.trace_route = Some(Arc::new(move |detail| {
+                if let Some(trace) = &mut summary.lock().unwrap().trace {
+                    trace.push(json!(detail));
+                }
+            }));
+        }
         let policy_slot = LauncherSlot::default();
         let (pause, paused) = watch::channel(false);
         // A ghost desktop leaves the keyboard to the user, whose Ctrl+C there is only a copy.
@@ -817,6 +886,9 @@ impl Active {
             let result = run.await;
             drop(keys);
             let mut summary = summary.lock().unwrap();
+            if let Some(trace) = &mut summary.trace {
+                trace.elapsed_ms = trace.start.elapsed().as_millis() as u64;
+            }
             summary.task_notes = std::mem::take(&mut *notes.lock().unwrap());
             if let Err(err) = result {
                 summary.error = Some(err.to_string());
@@ -1907,10 +1979,61 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn trace_bounds_history_and_only_includes_known_skip_reasons() {
+        let mut trace = TaskTrace::new();
+        for _ in 0..MAX_TRACE_EVENTS {
+            trace.record(&SessionEvent::Connected);
+        }
+        for reason in ["skipped after display switch", "skipped private"] {
+            trace.record(&SessionEvent::CommandResult {
+                seq: 9,
+                command_id: "private".into(),
+                kind: CommandKind::Press,
+                ok: false,
+                error: Some(reason.into()),
+                output: Some("private".into()),
+            });
+        }
+        assert_eq!(trace.omitted, 2);
+        assert_eq!(trace.events.len(), MAX_TRACE_EVENTS);
+        assert_eq!(trace.events[MAX_TRACE_EVENTS - 2]["reason"], "skipped after display switch");
+        assert!(!serde_json::to_string(&trace).unwrap().contains("private"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_trace_preserves_order_and_quiet_time_without_content() {
+        assert!(TaskArgs::parse(&json!({"prompt":"inspect","trace":1})).is_err());
+        let args = TaskArgs::parse(&json!({"prompt":"inspect","trace":true,"timeout_secs":8})).unwrap();
+        let (messages, mut responses) = mpsc::channel(4);
+        let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
+        let active =
+            Active::start(json!(1), options(&[]), args, None, false, output, |_, hooks, mut shutdown, _| async move {
+                act(&hooks, CommandKind::Text);
+                done(&hooks, CommandKind::Text);
+                quiet(&mut shutdown, 3).await;
+                (hooks.observe)(SessionEvent::Status("private".into()));
+                shutdown.await;
+                Ok(())
+            });
+        active.job.await;
+        let response = responses.recv().await.unwrap();
+        let trace = &response["result"]["structuredContent"]["trace"];
+        assert_eq!(trace["elapsed_ms"], 8000);
+        assert_eq!(
+            trace["events"],
+            json!([
+                {"ms":0,"seq":1,"start":"text"}, {"ms":0,"seq":1,"end":"text","ok":true}, {"ms":3000,"event":"status"}
+            ])
+        );
+        assert!(json!(Summary::default()).get("trace").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn saved_notes_are_returned_on_timeout_without_becoming_an_answer() {
         let (messages, mut responses) = mpsc::channel(4);
         let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
-        let args = TaskArgs { prompt: "inspect".into(), deadline: Some(Instant::now()), mcp_edits: vec![] };
+        let args =
+            TaskArgs { prompt: "inspect".into(), trace: false, deadline: Some(Instant::now()), mcp_edits: vec![] };
         let active =
             Active::start(json!(1), options(&[]), args, None, false, output, |opts, _, shutdown, _| async move {
                 shutdown.await;
@@ -1939,7 +2062,7 @@ mod tests {
         for outcome in ["timeout", "idle", "cancelled", "finished", "denied"] {
             let (messages, mut responses) = mpsc::channel(4);
             let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
-            let args = TaskArgs { prompt: "inspect".into(), deadline: None, mcp_edits: vec![] };
+            let args = TaskArgs { prompt: "inspect".into(), trace: false, deadline: None, mcp_edits: vec![] };
             let active =
                 Active::start(json!(1), options(&[]), args, None, false, output, |opts, _, shutdown, _| async move {
                     shutdown.await;
@@ -2034,8 +2157,12 @@ mod tests {
         let (messages, mut responses) = mpsc::channel(4);
         let output = Output { messages, failed: watch::channel(false).0, secrets: Arc::default() };
         let start = Instant::now();
-        let args =
-            TaskArgs { prompt: "inspect".into(), deadline: Some(start + Duration::from_secs(5)), mcp_edits: vec![] };
+        let args = TaskArgs {
+            prompt: "inspect".into(),
+            trace: false,
+            deadline: Some(start + Duration::from_secs(5)),
+            mcp_edits: vec![],
+        };
         let active = Active::start(
             json!(1),
             options(&[]),

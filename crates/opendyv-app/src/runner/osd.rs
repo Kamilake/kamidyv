@@ -33,7 +33,8 @@ impl Area {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 enum Page {
     Closed,
     Main,
@@ -50,6 +51,28 @@ pub(super) enum Route {
     Refused(&'static str),
     Switch(usize),
     Finish(String),
+    Paste,
+    Copy {
+        text: String,
+        cut: bool,
+    },
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct RouteTrace {
+    route: &'static str,
+    display: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    switch_to: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus: Option<usize>,
+    page: Page,
+    draft: bool,
+    saved: usize,
+    enter: bool,
+    /// Only keys a K panel refused or that were held while one was open, never desktop typing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
 }
 
 pub(super) struct Osd {
@@ -64,7 +87,11 @@ pub(super) struct Osd {
     pointer: Option<Point>,
     /// The real pointer is still on the display shown before the switch.
     pointer_left_behind: bool,
-    dismissed_editor: bool,
+    answer_selected: bool,
+    /// Modifier keys held down by earlier commands.
+    held: Vec<String>,
+    /// The current press started on the K button, so moving drags it.
+    moves_button: bool,
     pressed: Option<Point>,
     dragged: bool,
     /// The display and app that have the keyboard focus.
@@ -91,7 +118,9 @@ impl Osd {
             notes: notes::Notebook::default(),
             pointer: None,
             pointer_left_behind: false,
-            dismissed_editor: false,
+            answer_selected: false,
+            held: Vec::new(),
+            moves_button: false,
             pressed: None,
             dragged: false,
             focus: None,
@@ -125,7 +154,7 @@ impl Osd {
         self.page = Page::Closed;
         self.pointer = None;
         self.pointer_left_behind = true;
-        self.dismissed_editor = false;
+        self.held.clear();
         self.pressed = None;
         self.dragged = false;
     }
@@ -182,12 +211,9 @@ impl Osd {
             self.page = Page::Notes;
         } else if let Some((_, view, _)) = self.hint(picture).filter(|(area, ..)| area.contains(at)) {
             return Route::Switch(view);
-        } else if self.page == Page::Closed {
-            self.dismissed_editor = false;
-            return Route::Desktop;
-        } else if !self.menu(picture).contains(at) {
-            self.dismissed_editor = matches!(self.page, Page::Answer | Page::Notes);
+        } else if self.page == Page::Closed || !self.menu(picture).contains(at) {
             self.page = Page::Closed;
+            return Route::Desktop;
         } else if self.page == Page::Main {
             let displays = self.labels.len();
             match (0..=displays + 1).find(|&row| self.row(picture, row).contains(at)) {
@@ -212,6 +238,7 @@ impl Osd {
             return Route::Refused("empty_answer");
         }
         self.page = Page::Closed;
+        self.answer_selected = false;
         Route::Finish(std::mem::take(&mut self.answer).trim().to_owned())
     }
 
@@ -233,22 +260,190 @@ impl Osd {
         }
     }
 
-    fn navigation(cmd: &CommandBody) -> bool {
-        let Some(sequence) = cmd.name.as_deref().or(cmd.key.as_deref()) else { return false };
-        let Ok(chord) = Hotkey::parse(sequence) else { return false };
-        ["alt+tab", "alt+shift+tab", "ctrl+tab", "ctrl+shift+tab", "ctrl+l"]
-            .iter()
-            .any(|name| Hotkey::parse(name).is_ok_and(|nav| nav == chord.resolved()))
+    fn key_name(cmd: &CommandBody) -> Option<&str> {
+        match cmd.kind {
+            CommandKind::Press | CommandKind::Hold => cmd.key.as_deref().or(cmd.character.as_deref()),
+            CommandKind::Hotkey => cmd.name.as_deref().or(cmd.key.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// The chord `cmd` makes with the modifiers already held, spelled like `ctrl+shift+v`.
+    fn chord(&self, cmd: &CommandBody) -> Option<String> {
+        let name = Self::key_name(cmd)?;
+        let keys = if cmd.kind == CommandKind::Hotkey { name.split('+').collect() } else { vec![name] };
+        let chord = Hotkey::from_keys(self.held.iter().map(String::as_str).chain(keys)).ok()?;
+        Some(chord.resolved().to_string())
+    }
+
+    fn is_modifier(name: &str) -> bool {
+        Hotkey::parse(name)
+            .is_ok_and(|key| matches!(key.resolved().to_string().as_str(), "ctrl" | "alt" | "shift" | "super"))
+    }
+
+    /// The character a plain or shifted key types on a US keyboard.
+    fn typed(name: &str, shift: bool) -> Option<String> {
+        const PLAIN: &str = "1234567890-=[]\\;',./`";
+        const SHIFTED: &str = "!@#$%^&*()_+{}|:\"<>?~";
+        let mut chars = name.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else { return None };
+        if !shift {
+            return Some(ch.into());
+        }
+        let symbol = PLAIN.chars().position(|plain| plain == ch).and_then(|index| SHIFTED.chars().nth(index));
+        Some(symbol.map_or_else(|| ch.to_uppercase().collect(), String::from))
     }
 
     pub(super) fn navigated(&mut self) {
         self.page = Page::Closed;
-        self.dismissed_editor = false;
+    }
+
+    pub(super) fn released(&mut self) {
+        self.held.clear();
+    }
+
+    fn select_all(&mut self, selected: bool) {
+        match self.page {
+            Page::Notes => self.notes.select_all(selected),
+            _ => self.answer_selected = selected,
+        }
+    }
+
+    fn insert(&mut self, text: &str) -> Route {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.page == Page::Notes {
+            return self.notes.insert(&text);
+        }
+        let kept = if self.answer_selected { 0 } else { self.answer.len() };
+        if kept + text.len() > MAX_EVENT_BYTES {
+            return Route::Refused("answer_too_long");
+        }
+        self.answer.truncate(kept);
+        self.answer.push_str(&text);
+        self.answer_selected = false;
+        Route::Handled
+    }
+
+    pub(super) fn paste(&mut self, text: &str) -> Route {
+        match self.page {
+            Page::Answer | Page::Notes => self.insert(text),
+            Page::Closed | Page::Main => Route::Refused("panel_closed"),
+        }
+    }
+
+    fn erase(&mut self, word: bool) -> Route {
+        if self.page == Page::Notes {
+            return self.notes.erase(word);
+        }
+        if std::mem::take(&mut self.answer_selected) {
+            self.answer.clear();
+        } else {
+            erase(&mut self.answer, word);
+        }
+        Route::Handled
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.select_all(true);
+        self.erase(false);
+    }
+
+    /// Runs a key or text command in the open editor.
+    fn edit(&mut self, cmd: &CommandBody, picture: Point) -> Route {
+        const UNSUPPORTED: Route = Route::Refused("unsupported_key");
+        if cmd.kind == CommandKind::Text {
+            return self.insert(cmd.text.as_deref().unwrap_or_default());
+        }
+        let Some(chord) = self.chord(cmd) else { return UNSUPPORTED };
+        let notes = self.page == Page::Notes;
+        let (modifiers, key) = chord.rsplit_once('+').unwrap_or(("", &chord));
+        match chord.as_str() {
+            "ctrl+v" | "ctrl+shift+v" | "shift+insert" => return Route::Paste,
+            "ctrl+c" | "ctrl+shift+c" | "ctrl+insert" | "ctrl+x" | "shift+delete" => {
+                let text = if notes { self.notes.text() } else { &self.answer }.to_owned();
+                let cut = matches!(chord.as_str(), "ctrl+x" | "shift+delete");
+                return if text.is_empty() { Route::Handled } else { Route::Copy { text, cut } };
+            }
+            "ctrl+a" => self.select_all(true),
+            "backspace" | "shift+backspace" => return self.erase(false),
+            "ctrl+backspace" => return self.erase(true),
+            // The cursor is always at the end, so there is nothing after it to delete.
+            "delete" | "ctrl+delete" if notes && self.notes.selected() || !notes && self.answer_selected => {
+                return self.erase(false);
+            }
+            "escape" => {
+                self.select_all(false);
+                self.page = if notes { Page::Closed } else { Page::Main };
+            }
+            "ctrl+s" | "ctrl+enter" if notes => return self.notes.save_and_close(&mut self.page),
+            "enter" | "ctrl+enter" if !notes => return self.finish(),
+            "enter" | "shift+enter" => return self.insert("\n"),
+            "tab" => return self.insert("    "),
+            "space" | "shift+space" => return self.insert(" "),
+            "ctrl" | "alt" | "shift" | "insert" | "delete" | "ctrl+delete" => {}
+            "super" | "ctrl+tab" | "ctrl+shift+tab" | "ctrl+l" => return Route::Navigate,
+            _ if modifiers.split('+').any(|name| matches!(name, "alt" | "super")) => return Route::Navigate,
+            _ if key.len() > 1 && key.starts_with('f') => return Route::Navigate,
+            _ => {
+                let lines = match key {
+                    "up" => -1,
+                    "down" => 1,
+                    "pageup" => -10,
+                    "pagedown" => 10,
+                    "home" => isize::MIN,
+                    "end" => isize::MAX,
+                    "left" | "right" => 0,
+                    _ if matches!(modifiers, "" | "shift") => {
+                        let name = Self::key_name(cmd).unwrap_or_default();
+                        let name = if cmd.kind == CommandKind::Hotkey { key } else { name };
+                        let name = if name == "plus" { "+" } else { name };
+                        return Self::typed(name, modifiers == "shift").map_or(UNSUPPORTED, |text| self.insert(&text));
+                    }
+                    _ => return UNSUPPORTED,
+                };
+                self.select_all(false);
+                if notes {
+                    let area = self.menu(picture);
+                    self.notes.scroll(area, lines);
+                }
+            }
+        }
+        Route::Handled
+    }
+
+    pub(super) fn trace(&self, cmd: &CommandBody, route: &Route) -> RouteTrace {
+        let key = Self::key_name(cmd);
+        let named =
+            *route == Route::Refused("unsupported_key") || (cmd.kind == CommandKind::Hold && self.page != Page::Closed);
+        RouteTrace {
+            route: match route {
+                Route::Desktop => "desktop",
+                Route::Navigate => "navigate",
+                Route::Handled => "overlay",
+                Route::Refused(_) => "refused",
+                Route::Finish(_) => "finish",
+                Route::Switch(_) => "switch",
+                Route::Paste => "paste",
+                Route::Copy { .. } => "copy",
+            },
+            display: self.view + 1,
+            switch_to: if let Route::Switch(view) = route { Some(view + 1) } else { None },
+            focus: self.focus.as_ref().map(|(view, _)| view + 1),
+            page: self.page,
+            draft: self.notes.dirty(),
+            saved: self.notes.count(),
+            enter: cmd.kind != CommandKind::Hold
+                && key.is_some_and(|key| key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return")),
+            key: key.filter(|_| named).map(|key| key.chars().take(SHOWN_APP_CHARS).collect()),
+        }
     }
 
     pub(super) fn route(&mut self, cmd: &CommandBody) -> Route {
         let Some(picture) = self.picture else { return Route::Desktop };
         let absolute = cmd.relative != Some(true) && cmd.x.is_some() && cmd.y.is_some();
+        if cmd.kind == CommandKind::Release {
+            self.held.clear();
+        }
         match cmd.kind {
             CommandKind::Move | CommandKind::Click | CommandKind::Scroll | CommandKind::Hold | CommandKind::Drag
                 if self.pointer_left_behind
@@ -261,9 +456,11 @@ impl Osd {
                 self.pointer = self.target(picture, cmd);
                 self.pointer_left_behind &= !absolute;
                 if let (Some(from), Some(to)) = (self.pressed, self.pointer) {
-                    self.shift_button(picture, from, to);
-                    self.pressed = Some(to);
                     self.dragged |= (to.0 - from.0).hypot(to.1 - from.1) >= DRAG_SLOP;
+                    if self.moves_button {
+                        self.shift_button(picture, from, to);
+                        self.pressed = Some(to);
+                    }
                 }
                 Route::Desktop
             }
@@ -286,53 +483,51 @@ impl Osd {
                 };
                 match to {
                     Some(to) if self.on_button(picture, from) => self.shift_button(picture, from, to),
-                    None if self.on_button(picture, from) => self.pressed = Some(from),
-                    _ => {}
+                    Some(_) => self.select_all(matches!(self.page, Page::Answer | Page::Notes)),
+                    None => {
+                        self.moves_button = self.on_button(picture, from);
+                        self.pressed = Some(from);
+                    }
                 }
                 Route::Handled
             }
             CommandKind::Hold if cmd.button.is_some() => {
                 let Some(at) = self.pointer.filter(|&at| self.hit(picture, at)) else { return Route::Desktop };
-                self.pressed = self.on_button(picture, at).then_some(at);
+                self.moves_button = self.on_button(picture, at);
+                self.pressed = Some(at);
                 Route::Handled
             }
-            CommandKind::Release => match self.pressed.take() {
-                Some(at) if !std::mem::take(&mut self.dragged) => self.click(picture, at),
+            CommandKind::Release => match (self.pressed.take(), std::mem::take(&mut self.dragged)) {
+                (Some(at), false) => self.click(picture, at),
+                (Some(_), true) if !self.moves_button && matches!(self.page, Page::Answer | Page::Notes) => {
+                    self.select_all(true);
+                    Route::Handled
+                }
                 _ => Route::Desktop,
             },
-            CommandKind::Hotkey if (self.dismissed_editor || self.page != Page::Closed) && Self::navigation(cmd) => {
-                Route::Navigate
+            CommandKind::Hold if Self::key_name(cmd).is_some_and(Self::is_modifier) => {
+                self.held.extend(Self::key_name(cmd).map(str::to_owned));
+                if self.page == Page::Main {
+                    self.page = Page::Closed;
+                }
+                Route::Desktop
             }
-            CommandKind::Text | CommandKind::Press | CommandKind::Hotkey | CommandKind::Hold | CommandKind::Scroll
-                if self.page == Page::Notes =>
-            {
+            CommandKind::Text | CommandKind::Press | CommandKind::Hotkey | CommandKind::Hold => match self.page {
+                Page::Closed => Route::Desktop,
+                Page::Main => {
+                    self.page = Page::Closed;
+                    if self.chord(cmd).as_deref() == Some("escape") { Route::Handled } else { Route::Desktop }
+                }
+                Page::Answer | Page::Notes => self.edit(cmd, picture),
+            },
+            CommandKind::Scroll if self.page == Page::Notes => {
                 let area = self.menu(picture);
-                self.notes.input(cmd, &mut self.page, area)
-            }
-            CommandKind::Scroll if self.pointer.is_some_and(|at| self.hit(picture, at)) => Route::Handled,
-            CommandKind::Text if self.page == Page::Answer => {
-                let text = cmd.text.as_deref().unwrap_or_default();
-                if self.answer.len() + text.len() > MAX_EVENT_BYTES {
-                    return Route::Refused("answer_too_long");
+                if self.target(picture, cmd).is_some_and(|at| !area.contains(at)) {
+                    return Route::Desktop;
                 }
-                self.answer.push_str(text);
+                let delta = cmd.dy.unwrap_or_default();
+                self.notes.scroll(area, if delta < 0.0 { -3 } else { 3 * isize::from(delta > 0.0) });
                 Route::Handled
-            }
-            CommandKind::Press if self.page == Page::Answer => {
-                let key = cmd.key.as_deref().or(cmd.character.as_deref()).unwrap_or_default();
-                match key.to_ascii_lowercase().as_str() {
-                    "enter" | "return" => return self.finish(),
-                    "backspace" => drop(self.answer.pop()),
-                    "escape" | "esc" => self.page = Page::Main,
-                    _ => return Route::Refused("unsupported_key"),
-                }
-                Route::Handled
-            }
-            CommandKind::Hotkey if self.page == Page::Answer => Route::Refused("unsupported_key"),
-            CommandKind::Text | CommandKind::Press | CommandKind::Hotkey | CommandKind::Hold
-                if self.dismissed_editor || self.page == Page::Main =>
-            {
-                Route::Refused("click_target_first")
             }
             _ => Route::Desktop,
         }
@@ -424,7 +619,7 @@ impl Osd {
         } else {
             let skip = self.answer.chars().count().saturating_sub(SHOWN_ANSWER_CHARS);
             let tail: String = self.answer.chars().skip(skip).map(|c| if c == '\n' { ' ' } else { c }).collect();
-            row(self.row(picture, 0), "#000000", format!("{tail}|"));
+            row(self.row(picture, 0), if self.answer_selected { "#1d4ed8" } else { "#000000" }, format!("{tail}|"));
             row(self.back(picture), "#334155", "Back".into());
             row(self.send(picture), "#1d4ed8", "Send".into());
         }
@@ -444,6 +639,15 @@ fn fill(art: &mut Vec<OverlayDrawable>, area: Area, color: &str) {
 
 fn text(art: &mut Vec<OverlayDrawable>, x: f64, y: f64, text: String) {
     art.push(OverlayDrawable::Label { id: None, at: CommandPoint { x, y }, text, color: "white".into() });
+}
+
+/// Drops the last character, or the last word.
+fn erase(text: &mut String, word: bool) {
+    if word {
+        text.truncate(text.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len());
+    } else {
+        text.pop();
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +683,44 @@ mod tests {
     fn click(osd: &mut Osd, point: Point) -> Route {
         assert_eq!(osd.route(&at(CommandKind::Move, point)), Route::Desktop);
         osd.route(&CommandBody::empty(CommandKind::Click))
+    }
+
+    #[test]
+    fn route_trace_distinguishes_desktop_enter_from_note_edits_without_content() {
+        let mut osd = osd();
+        osd.set_focus(Some((2, "private.exe".into())));
+        let enter = CommandBody { key: Some("Enter".into()), ..CommandBody::empty(CommandKind::Press) };
+        let route = osd.route(&enter);
+        let trace = osd.trace(&enter, &route);
+        assert!(trace.enter && trace.route == "desktop" && trace.display == 2 && trace.focus == Some(3));
+        let tab = middle(osd.notes_tab(PICTURE).unwrap());
+        click(&mut osd, tab);
+        let write = CommandBody { text: Some("private".into()), ..CommandBody::empty(CommandKind::Text) };
+        let route = osd.route(&write);
+        assert!(!serde_json::to_string(&osd.trace(&write, &route)).unwrap().contains("private"));
+        let route = osd.route(&enter);
+        let trace = osd.trace(&enter, &route);
+        assert!(trace.enter && trace.route == "overlay" && trace.page == Page::Notes && trace.draft);
+        let save = at(CommandKind::Click, middle(notes::control(osd.menu(PICTURE), 5)));
+        let route = osd.route(&save);
+        let trace = osd.trace(&save, &route);
+        assert!(!trace.draft && trace.saved == 1 && trace.page == Page::Closed);
+    }
+
+    #[test]
+    fn route_trace_names_only_keys_a_panel_refused_or_held() {
+        let mut osd = osd();
+        let key = |kind, key: &str| CommandBody { key: Some(key.into()), ..CommandBody::empty(kind) };
+        let (hold, press) = (key(CommandKind::Hold, "ctrl"), key(CommandKind::Press, "v"));
+        let traced = |osd: &mut Osd, cmd: &CommandBody| {
+            let route = osd.route(cmd);
+            osd.trace(cmd, &route).key
+        };
+        assert_eq!((traced(&mut osd, &hold), traced(&mut osd, &press)), (None, None));
+        osd.page = Page::Answer;
+        assert_eq!(traced(&mut osd, &hold).as_deref(), Some("ctrl"));
+        assert_eq!(traced(&mut osd, &press), None);
+        assert_eq!(traced(&mut osd, &key(CommandKind::Press, "z")).as_deref(), Some("z"));
     }
 
     #[test]
@@ -613,11 +855,8 @@ mod tests {
             assert_eq!(osd.route(&typing), Route::Handled);
             assert_eq!(osd.route(&hotkey(name)), Route::Navigate);
             assert_eq!(osd.page, Page::Notes);
-            assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Handled);
-            assert_eq!(osd.route(&hotkey("ctrl+v")), Route::Refused("click_target_first"));
             let fallback = CommandBody { key: Some(name.into()), ..CommandBody::empty(CommandKind::Hotkey) };
             assert_eq!(osd.route(&fallback), Route::Navigate);
-            assert_eq!(osd.route(&typing), Route::Refused("click_target_first"));
             osd.navigated();
             assert_eq!(osd.route(&typing), Route::Desktop);
             assert_eq!(osd.task_notes().note_draft.unwrap().title, "Draft");
@@ -625,19 +864,72 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_a_panel_does_not_click_the_app_behind_it() {
-        for page in [Page::Main, Page::Answer, Page::Notes] {
+    fn main_menu_does_not_eat_desktop_shortcuts_or_outside_clicks() {
+        let mut osd = osd();
+        let button = osd.button(PICTURE);
+        assert_eq!(click(&mut osd, button), Route::Handled);
+        for (kind, name) in [(CommandKind::Hold, "ctrl"), (CommandKind::Hold, "shift"), (CommandKind::Press, "enter")] {
+            let cmd = CommandBody { key: Some(name.into()), ..CommandBody::empty(kind) };
+            assert_eq!(osd.route(&cmd), Route::Desktop);
+            assert_eq!(osd.page, Page::Closed);
+        }
+        assert_eq!(osd.route(&CommandBody::empty(CommandKind::Release)), Route::Desktop);
+        assert_eq!(click(&mut osd, button), Route::Handled);
+        assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Desktop);
+        assert_eq!(osd.page, Page::Closed);
+    }
+
+    #[test]
+    fn an_outside_click_leaves_the_editor_and_reaches_the_app() {
+        for page in [Page::Answer, Page::Notes] {
             let mut osd = osd();
             osd.page = page;
-            let outside = (500.0, 500.0);
-            assert_eq!(click(&mut osd, outside), Route::Handled, "{page:?}");
+            let typing = CommandBody { text: Some("kept".into()), ..CommandBody::empty(CommandKind::Text) };
+            assert_eq!(osd.route(&typing), Route::Handled);
+            assert_eq!(click(&mut osd, (500.0, 500.0)), Route::Desktop, "{page:?}");
             assert_eq!(osd.page, Page::Closed);
-            let typing = CommandBody::empty(CommandKind::Text);
-            if page != Page::Main {
-                assert_eq!(osd.route(&typing), Route::Refused("click_target_first"));
-            }
-            assert_eq!(click(&mut osd, outside), Route::Desktop);
             assert_eq!(osd.route(&typing), Route::Desktop);
+            assert!(if page == Page::Notes { osd.notes.text() == "kept" } else { osd.answer == "kept" });
+        }
+    }
+
+    #[test]
+    fn clipboard_shortcuts_work_as_one_hotkey_or_as_held_keys() {
+        let key = |kind, name: &str| CommandBody { key: Some(name.into()), ..CommandBody::empty(kind) };
+        for page in [Page::Answer, Page::Notes] {
+            let mut osd = osd();
+            osd.page = page;
+            assert_eq!(osd.paste("one\r\ntwo"), Route::Handled);
+            let copied = |cut| Route::Copy { text: "one\ntwo".into(), cut };
+            for (chord, expected) in [
+                ("ctrl+v", Route::Paste),
+                ("shift+insert", Route::Paste),
+                ("ctrl+shift+v", Route::Paste),
+                ("ctrl+c", copied(false)),
+                ("ctrl+insert", copied(false)),
+                ("ctrl+x", copied(true)),
+                ("shift+delete", copied(true)),
+            ] {
+                assert_eq!(osd.route(&key(CommandKind::Hotkey, chord)), expected, "{chord}");
+                let mut keys: Vec<&str> = chord.split('+').collect();
+                let last = keys.pop().unwrap();
+                for name in keys {
+                    assert_eq!(osd.route(&key(CommandKind::Hold, name)), Route::Desktop);
+                }
+                assert_eq!(osd.route(&key(CommandKind::Press, last)), expected, "held {chord}");
+                osd.route(&CommandBody::empty(CommandKind::Release));
+            }
+            osd.route(&key(CommandKind::Hotkey, "ctrl+a"));
+            assert_eq!(osd.paste("new words"), Route::Handled);
+            osd.route(&key(CommandKind::Hotkey, "ctrl+backspace"));
+            for name in ["A", "b", "space"] {
+                assert_eq!(osd.route(&key(CommandKind::Press, name)), Route::Handled);
+            }
+            assert_eq!(osd.route(&key(CommandKind::Hotkey, "shift+1")), Route::Handled);
+            assert!(matches!(osd.route(&key(CommandKind::Hotkey, "ctrl+c")),
+                Route::Copy { text, .. } if text == "new Ab !"));
+            osd.clear();
+            assert_eq!(osd.route(&key(CommandKind::Hotkey, "ctrl+c")), Route::Handled);
         }
     }
 

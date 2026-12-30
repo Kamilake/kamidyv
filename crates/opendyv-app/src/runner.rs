@@ -103,6 +103,8 @@ pub(crate) struct TaskNotes {
     pub note_draft: Option<TaskNote>,
 }
 
+type RouteObserver = Arc<dyn Fn(osd::RouteTrace) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct RunOptions {
     pub record_procedure: bool,
@@ -140,6 +142,7 @@ pub struct RunOptions {
     /// Only `opendyv mcp` sets it: draw the K menu, which switches displays and sends the answer.
     pub osd: bool,
     pub task_notes: Option<Arc<Mutex<TaskNotes>>>,
+    pub trace_route: Option<RouteObserver>,
 }
 
 #[derive(Clone)]
@@ -6913,7 +6916,8 @@ async fn run_on_desktop(
     let (frame_tx, mut frame_rx) = mpsc::channel(2);
     let annotations = (Arc::clone(&overlay), desktop_overlay.as_ref().map(DesktopOverlay::link));
     let provider = Arc::clone(&privacy.provider);
-    let executor = desks::Desks::new(executor, desktop_overlay, Arc::clone(&overlay), switching);
+    let mut executor = desks::Desks::new(executor, desktop_overlay, Arc::clone(&overlay), switching);
+    executor.trace_route = opts.trace_route;
     let activity = (opts.adaptive_fps && on_desktop).then(|| Arc::clone(&executor.activity));
     let video_controls = executor.video_controls();
     let startup = connect_with_capture(

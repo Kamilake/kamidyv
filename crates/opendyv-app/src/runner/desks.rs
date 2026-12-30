@@ -10,7 +10,8 @@ const FOCUS_POLL: Duration = Duration::from_millis(300);
 pub(super) const OSD_CONTEXT: &str = "A floating round K button is drawn on the screen. You see one display at a time: \
     click K to switch to another display, since apps and dialogs may open there. Drag K away if it covers something. \
     A blue Focus label means the window with keyboard focus is on another display. Clicking it shows that display. \
-    Clicking outside an open K panel only closes it. \
+    Clicking outside an open K panel closes it, keeps its draft and clicks what is there. \
+    Ctrl+V or Shift+Insert pastes into K Notes and the Finish task answer, so copy long output instead of retyping it. \
     Recent history is limited. K Notes next to K can keep findings and progress across pages and waits. \
     Type a short title on the first line, then details on separate lines. Check Done for completed steps and click Save. \
     Use New note for another topic, Previous and Next to review. Notes are visible locally and sent to the caller, \
@@ -113,6 +114,7 @@ pub(super) struct Desks {
     shared: Arc<Shared>,
     switching: Option<Switching>,
     pub(super) activity: Arc<AtomicBool>,
+    pub(super) trace_route: Option<RouteObserver>,
 }
 
 impl Desks {
@@ -134,7 +136,7 @@ impl Desks {
             answer: None,
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), overlay, video_controls: Arc::default() });
-        Self { shared, switching, activity: Arc::default() }
+        Self { shared, switching, activity: Arc::default(), trace_route: None }
     }
 
     fn note_input(&self, cmd: &CommandBody) {
@@ -267,7 +269,20 @@ impl CommandRunner for Desks {
         approvals: &[InputApproval],
     ) -> InputOutcome {
         self.note_input(cmd);
-        let route = self.shared.state().osd.as_mut().map_or(Route::Desktop, |osd| osd.route(cmd));
+        let (route, detail) = {
+            let mut state = self.shared.state();
+            match &mut state.osd {
+                Some(osd) => {
+                    let route = osd.route(cmd);
+                    let detail = self.trace_route.as_ref().map(|_| osd.trace(cmd, &route));
+                    (route, detail)
+                }
+                None => (Route::Desktop, None),
+            }
+        };
+        if let (Some(report), Some(detail)) = (&self.trace_route, detail) {
+            report(detail);
+        }
         self.shared.draw();
         let result = match route {
             Route::Handled if cmd.kind != CommandKind::Release => Ok(()),
@@ -285,6 +300,26 @@ impl CommandRunner for Desks {
                 return self.active().execute_confirmable(command_id, cmd, cancellation, approvals).await;
             }
             Route::Refused(code) => Err(code),
+            Route::Paste => {
+                let text = tokio::task::spawn_blocking(opendyv_platform::clipboard_text).await;
+                let result = text.unwrap_or(Err("clipboard_unavailable")).and_then(|text| {
+                    let route = self.shared.state().osd.as_mut().map(|osd| osd.paste(&text));
+                    if let Some(Route::Refused(code)) = route { Err(code) } else { Ok(()) }
+                });
+                self.shared.draw();
+                result
+            }
+            Route::Copy { text, cut } => {
+                let copied = tokio::task::spawn_blocking(move || opendyv_platform::set_clipboard_text(&text)).await;
+                let result = copied.unwrap_or(Err("clipboard_unavailable"));
+                if cut && result.is_ok() {
+                    if let Some(osd) = &mut self.shared.state().osd {
+                        osd.clear();
+                    }
+                    self.shared.draw();
+                }
+                result
+            }
             Route::Finish(answer) => {
                 self.shared.state().answer = Some(answer);
                 Ok(())
@@ -307,6 +342,9 @@ impl CommandRunner for Desks {
     }
 
     async fn release_all(&self) -> Result<(), PlatformError> {
+        if let Some(osd) = &mut self.shared.state().osd {
+            osd.released();
+        }
         self.active().release_all().await
     }
 

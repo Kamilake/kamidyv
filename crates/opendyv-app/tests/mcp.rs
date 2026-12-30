@@ -205,6 +205,7 @@ async fn stdio_lists_the_tools_and_rejects_overrides_before_connecting() {
                 assert_eq!(tool["inputSchema"]["required"], json!(["prompt"]));
                 assert_eq!(tool["inputSchema"]["properties"]["prompt"]["maxLength"], MAX_EVENT_BYTES);
                 assert_eq!(tool["inputSchema"]["properties"]["timeout_secs"]["exclusiveMinimum"], 0);
+                assert_eq!(tool["inputSchema"]["properties"]["trace"]["type"], "boolean");
                 assert_eq!(tool["inputSchema"]["properties"]["privacy"]["additionalProperties"], false);
             }
             "opendyv_doctor" => assert_eq!(tool["inputSchema"]["properties"], json!({})),
@@ -286,7 +287,7 @@ async fn default_audio_silence_progress_and_dry_run_confirmation_until_task_fini
 
 async fn check_task_finish(worker: &str) {
     let mut client = Client::launch_with(false, false, worker).await;
-    client.call(10, json!({"prompt":"/quit"})).await;
+    client.call(10, json!({"prompt":"/quit","trace":true})).await;
     let prompt = client.peer.wait_for_received(1, WAIT).await.unwrap();
     assert_eq!(client.answerer.context.lock().unwrap().as_deref(), Some("/quit"));
     assert!(matches!(prompt,ClientEvent::InputTextAppend {text,..} if text == "/quit"));
@@ -319,6 +320,12 @@ async fn check_task_finish(worker: &str) {
         .unwrap();
     let data = client.task_result("finished").await;
     assert_eq!(data["last_label"], "checking <redacted> <redacted>");
+    let trace = &data["trace"];
+    let events = trace["events"].as_array().unwrap();
+    let starts: Vec<_> = events.iter().filter_map(|item| item["start"].as_str()).collect();
+    assert_eq!(starts, ["confirm", "click", "task.finish"]);
+    assert!(!trace.to_string().contains("checking"));
+    assert_eq!(trace["omitted"], 0);
     assert_eq!(data["safety_outcomes"], json!(["allowed"]));
     assert_eq!(data["executed_commands"], 3);
     assert_eq!(data["failed_commands"], 0);
@@ -520,6 +527,104 @@ async fn the_installed_worker_clicks_task_manager_but_a_standalone_run_cannot() 
         client.finish().await;
         assert_eq!(focused, path == "service", "{path}");
     }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "types into the window handle in KAMI_CONSOLE without Enter; needs the Kamidyv service"]
+async fn the_installed_worker_types_into_a_console() {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, SetForegroundWindow};
+
+    let handle: isize = std::env::var("KAMI_CONSOLE").unwrap().parse().unwrap();
+    let window = HWND(handle as *mut _);
+    let mut area = RECT::default();
+    // Windows lets only the process behind the last input change the foreground window.
+    let mut keyboard = enigo::Enigo::new(&enigo::Settings::default()).unwrap();
+    enigo::Keyboard::key(&mut keyboard, enigo::Key::Other(0xE8), enigo::Direction::Click).unwrap();
+    // SAFETY: `area` is writable, and the other arguments are plain values.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetForegroundWindow(window);
+        GetWindowRect(window, &mut area).unwrap();
+    }
+    let (x, y) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+    let mut displays = opendyv_platform::list_displays().unwrap();
+    displays.sort_by_key(|display| (display.x, display.y));
+    let primary = displays.iter().position(|display| display.is_primary).unwrap();
+    let inside = |at: i32, start: i32, size: u32| (start..start + size as i32).contains(&at);
+    let view = displays.iter().position(|d| inside(x, d.x, d.width) && inside(y, d.y, d.height)).unwrap();
+
+    let picture = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&picture);
+    let peer = MockPeer::inspecting_frames(Arc::new(move |frame| {
+        *kept.lock().unwrap() = Some(frame.rgb.clone());
+        Ok(())
+    }));
+    let save = |name: &str| {
+        let guard = picture.lock().unwrap();
+        let shot = guard.as_ref().unwrap();
+        let rgb: Vec<u8> = (0..shot.height)
+            .flat_map(|y| (0..shot.width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let pixel = shot.pixel(x, y);
+                [pixel.r, pixel.g, pixel.b]
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!("kami-console-{name}.png"));
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), shot.width, shot.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&rgb).unwrap();
+    };
+
+    let mut client = Client::spawn_with(peer, true, true, None, false).await;
+    let call = json!({"name":"skydive_task","arguments":{"prompt":"test"}});
+    client.send(json!({"id":10,"method":"tools/call","params":call})).await;
+    client.peer.wait_for_received(1, WAIT).await.unwrap();
+    let mut size = client.picture_of(&displays[primary]).await;
+    if view != primary {
+        let (bx, by) = ((size.0 * 0.97).min(size.0 - 28.0), size.1 / 2.0);
+        let height = 44.0 + (displays.len() as f64 + 2.0) * 58.0 + 10.0;
+        let top = (by - height / 2.0).clamp(10.0, (size.1 - height - 10.0).max(10.0));
+        let row = (bx - 240.0, top + 44.0 + view as f64 * 58.0 + 25.0);
+        let menu = [(bx, by), row].map(|(x, y)| json!({"type":"click","x":x,"y":y}));
+        assert_eq!(client.batch(1, &menu).await, ["succeeded"; 2]);
+        size = client.picture_of(&displays[view]).await;
+    }
+    let settle = || tokio::time::sleep(Duration::from_millis(1500));
+    settle().await;
+    save("0-before");
+    // SAFETY: takes no arguments.
+    let focused = unsafe { GetForegroundWindow() } == window;
+    eprintln!("console focused before typing: {focused}, area {area:?}, picture {size:?}");
+    if focused {
+        let display = &displays[view];
+        let at = (
+            f64::from(x - display.x) * size.0 / f64::from(display.width),
+            f64::from(y - display.y) * size.1 / f64::from(display.height),
+        );
+        let text = json!({"type":"text","text":"Hyper-V\\Get-VM | fl Name,Id"});
+        let escape = json!({"type":"press","key":"escape"});
+        let steps = [
+            ("1-text", vec![text.clone()]),
+            ("2-escape", vec![escape.clone()]),
+            ("3-click-text", vec![json!({"type":"click","x":at.0,"y":at.1}), text]),
+            ("4-escape", vec![escape.clone(), escape.clone()]),
+            ("5-press", "abc".chars().map(|key| json!({"type":"press","key":key.to_string()})).collect()),
+            ("6-escape", vec![escape]),
+        ];
+        for (seq, (name, commands)) in steps.iter().enumerate() {
+            let statuses = client.batch(seq as u64 + 2, commands).await;
+            settle().await;
+            save(name);
+            eprintln!("{name}: {statuses:?}");
+        }
+    }
+    client.batch(20, &[json!({"type":"task.finish"})]).await;
+    client.response(10).await;
+    client.finish().await;
+    assert!(focused, "the console did not take the focus");
 }
 
 #[cfg(windows)]

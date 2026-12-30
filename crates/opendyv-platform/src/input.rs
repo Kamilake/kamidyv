@@ -414,6 +414,36 @@ fn windows_has_vk_mapping(c: char) -> bool {
     unsafe { VkKeyScanExW(encoded[0], layout) >= 0 }
 }
 
+/// The focused classic console, which can drop `KEYEVENTF_UNICODE` input that `SendInput` accepted.
+#[cfg(target_os = "windows")]
+fn focused_console() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+
+    let mut class = [0u16; 32];
+    // SAFETY: `class` is writable for its whole length, and a stale window only yields no name.
+    let (window, len) = unsafe {
+        let window = GetForegroundWindow();
+        (window, GetClassNameW(window, &mut class))
+    };
+    (String::from_utf16_lossy(&class[..len.max(0) as usize]) == "ConsoleWindowClass").then_some(window)
+}
+
+#[cfg(target_os = "windows")]
+fn post_text(window: windows::Win32::Foundation::HWND, text: &str) -> Result<(), PlatformError> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
+
+    if text.contains('\0') {
+        return Err(PlatformError::Input("the text contained a null byte".into()));
+    }
+    for unit in text.replace("\r\n", "\r").replace('\n', "\r").encode_utf16() {
+        // SAFETY: `WM_CHAR` carries plain values, and a window that is gone returns an error.
+        unsafe { PostMessageW(Some(window), WM_CHAR, WPARAM(unit.into()), LPARAM(1)) }
+            .map_err(|err| PlatformError::Input(format!("cannot type into the console: {err}")))?;
+    }
+    Ok(())
+}
+
 impl InputDriver for Enigo {
     fn move_mouse(&mut self, x: i32, y: i32, coordinate: Coordinate) -> Result<(), PlatformError> {
         Mouse::move_mouse(self, x, y, coordinate).map_err(|e| PlatformError::Input(e.to_string()))
@@ -436,6 +466,10 @@ impl InputDriver for Enigo {
     }
 
     fn text(&mut self, text: &str) -> Result<(), PlatformError> {
+        #[cfg(target_os = "windows")]
+        if let Some(console) = focused_console() {
+            return post_text(console, text);
+        }
         Keyboard::text(self, text).map_err(|e| PlatformError::Input(e.to_string()))
     }
 

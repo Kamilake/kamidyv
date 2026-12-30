@@ -428,6 +428,7 @@ impl SessionFlags {
             pause: None,
             osd: false,
             task_notes: None,
+            trace_route: None,
         }
     }
 }

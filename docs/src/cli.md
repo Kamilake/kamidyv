@@ -1223,6 +1223,24 @@ Supply `params._meta.progressToken` on `tools/call` to receive
 `notifications/progress` as the session connects, updates the status label,
 runs commands, reports safety decisions, pauses and stops.
 
+For a task that stalls or repeats, add `"trace": true` to `skydive_task`.
+The result adds `trace.elapsed_ms` and the last 512 `trace.events` in order,
+with `omitted` counting older events. `ms` is time since task start, including
+pauses. Match `start` and `end` by `seq`. An `end` without a start may be a
+skipped command: check `reason` for a display switch or earlier failure.
+
+With the K menu enabled, `route` entries between start and end show whether
+input went to the desktop executor or overlay, was refused, or requested a
+display switch (`switch_to`). `display` and the last observed `focus` are
+one-based display numbers. `page`, `draft` and `saved` show panel and note
+state after routing. `enter` flags a standalone Enter/Return press or hotkey,
+not a newline in pasted text. `key` names a key that a K panel refused as
+unsupported, or one held while a panel was open, such as the modifier of a
+refused shortcut. Other keys are not named. A successful desktop command does not prove
+that an application processed it. The trace omits typed text, window titles,
+coordinates and note contents. It is returned to the caller, not written to
+disk by the server. The usual result fields can still contain private data.
+
 A live task on your own Windows desktop runs under your supervision. opendyv
 approves each Skydive `confirm` automatically and lists it in `auto_approved`.
 It also tells Skydive, ahead of any `--context-file` text, to accept prompts
@@ -1271,8 +1289,10 @@ says only "a window" if the focused window is protected or its visibility
 cannot be verified. The button is off with
 `--no-video` or an App Lens. Commands sent before a switch are cancelled, and
 input waits until a picture of the new display has been sent. Late commands
-with a video timestamp from before the switch are skipped too. Skydive's first
-click outside an open K panel closes it without clicking the app underneath.
+with a video timestamp from before the switch are skipped too. A click outside
+an open K panel closes it, keeps any draft and clicks the app underneath. A key
+pressed while the K menu is open closes the menu and goes to the desktop; Esc
+only closes the menu.
 
 **K Notes** gives Skydive working memory for one Windows desktop task. The
 desktop overlay shows the title, body and cursor as Skydive edits a note.
@@ -1287,8 +1307,25 @@ title; the remaining lines are the content. **New note**, **Previous** and
 **Next** switch entries after saving or cancelling edits. Typing appends,
 Enter adds a line, Ctrl+A selects all for replacement, and scrolling reviews
 long entries. The limit is 16 notes of 8 KiB each. Saving does not end a task.
-Alt+Tab, Ctrl+Tab, their Shift variants and Ctrl+L can leave the editor without
-losing the draft. They still pass through the normal desktop input checks.
+Alt, Windows and function-key shortcuts, Ctrl+Tab and Ctrl+L leave the editor
+without losing the draft. They still pass through the normal desktop input
+checks.
+
+K Notes and the **Finish task** answer share these editing keys, sent as one
+hotkey or as held keys. Copy and cut take the whole text.
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+V, Ctrl+Shift+V, Shift+Insert | Paste |
+| Ctrl+C, Ctrl+Shift+C, Ctrl+Insert | Copy |
+| Ctrl+X, Shift+Delete | Cut |
+| Ctrl+A, or a drag inside the panel | Select all |
+| Backspace, Ctrl+Backspace | Delete a character or a word |
+| Ctrl+S, Ctrl+Enter | Save the note |
+| Enter, Ctrl+Enter in the answer | Send the answer |
+| Shift+Enter | Add a line |
+| Arrows, Page Up, Page Down, Home, End | Scroll the note |
+| Esc | Close the note, or go back from the answer |
 
 Notes are held in memory and not written to disk by the server. Their text
 is sent to Skydive in video and returned entries may be retained by the

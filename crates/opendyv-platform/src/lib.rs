@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+mod clipboard;
 pub mod display;
 #[cfg(target_os = "windows")]
 mod gdi;
@@ -40,6 +41,7 @@ pub use capture::{
     AnnexBFrameInfo, CaptureGeometry, CaptureSource, CaptureTarget, DisplayStill, EncodedVideoFrame,
     H264ScreenCapturer, H264SpsInfo, capture_still, inspect_annex_b_frame, parse_annex_b_sps,
 };
+pub use clipboard::{clipboard_text, set_clipboard_text};
 pub use display::{
     DisplayCoordinateSpace, DisplayDiscovery, DisplayInfo, PictureSize, list_displays, list_displays_detailed,
     primary_display, same_session_display,

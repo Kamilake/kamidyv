@@ -374,7 +374,8 @@ still copies.
   the terminal's foreground job. It turns the flag back on when the session
   shuts down and when the process exits. If `opendyv` is killed while the
   flag is off and your shell doesn't restore it, run `stty isig`.
-- A paste can't be checked, since `opendyv` doesn't read the clipboard.
+- A paste into an app can't be checked, since `opendyv` reads the clipboard
+  only for its own K panels.
   Ghost desktops and `--dry-run` leave the terminal alone, since their input
   can't reach it. Windows consoles aren't covered yet.
 
@@ -774,8 +775,12 @@ backend exposes:
   hide elevated executable names from an unelevated `opendyv`, virtual desktop
   names are unavailable (making `--workspace-lens` unavailable), and toast
   notifications use heuristic detection.
-- **Clipboard and media.** `opendyv` does not read the clipboard, so it cannot
-  inspect pasted text for secrets or signal keys. Close or move anything you do
+- **Clipboard and media.** On Windows, `opendyv` reads the clipboard when
+  Skydive pastes into K Notes or the Finish task answer, and replaces it when
+  Skydive copies or cuts there. Pasted text is shown to Skydive and returned to
+  the caller. Text that a password manager marks as private is refused.
+  `opendyv` does not inspect what Skydive pastes into other apps for secrets or
+  signal keys. Close or move anything you do
   not want to share before connecting, and use `--dry-run` to keep desktop
   input off.
 
