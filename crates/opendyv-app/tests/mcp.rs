@@ -386,8 +386,9 @@ async fn the_k_menu_visits_every_display_and_sends_the_answer() {
     let button = |(w, h): (f64, f64)| ((w * 0.97).min(w - 28.0), h / 2.0);
     let row = |picture: (f64, f64), index: f64| {
         let (x, y) = button(picture);
-        let height = 44.0 + (count + 1.0) * 58.0 + 10.0;
-        (x - 240.0, y - height / 2.0 + 44.0 + index * 58.0 + 25.0)
+        let height = 44.0 + (count + 2.0) * 58.0 + 10.0;
+        let top = (y - height / 2.0).clamp(10.0, (picture.1 - height - 10.0).max(10.0));
+        (x - 240.0, top + 44.0 + index * 58.0 + 25.0)
     };
 
     let mut client = Client::launch(true, true).await;
