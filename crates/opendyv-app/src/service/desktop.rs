@@ -1,17 +1,22 @@
 //! Starts the `LocalSystem` worker in the signed-in user's session, from the service in session 0.
 
-use std::io;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{self, PipeReader, Read};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::process::{Command, ExitStatus, Output};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
-use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityImpersonation, SetTokenInformation,
+    DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, PSID, SecurityImpersonation, SetTokenInformation,
     TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
     TOKEN_USER, TokenElevation, TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
 };
@@ -20,14 +25,15 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
-    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess,
+    OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 const POLL: Duration = Duration::from_secs(1);
 /// Keeps a worker that fails at once from being restarted in a tight loop.
 const RESTART: Duration = Duration::from_secs(10);
 const STOP_MILLIS: u32 = 20_000;
+const MAX_OUTPUT: u64 = 65536;
 
 /// Keeps one worker in the active session until `stop` receives or closes, then hands it over.
 pub(super) fn supervise(stop: &Receiver<()>) -> Option<Worker> {
@@ -185,16 +191,21 @@ fn is_elevated(token: &OwnedHandle) -> io::Result<bool> {
     token_information::<TOKEN_ELEVATION>(token, TokenElevation).map(|elevation| elevation.TokenIsElevated != 0)
 }
 
+/// The token the user signed in with, which UAC limits for an administrator.
+fn user_token(session: u32) -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: `token` is writable, and the returned handle is owned at once.
+    unsafe {
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
 /// The user's administrator token, which UAC links to the limited one they signed in with.
 fn elevated_token(session: u32) -> Result<OwnedHandle> {
-    let mut token = null_mut();
-    // SAFETY: `token` is writable, and the returned handles are owned at once.
-    let token = unsafe {
-        if WTSQueryUserToken(session, &mut token) == 0 {
-            return Err(io::Error::last_os_error()).context("no user is signed in");
-        }
-        OwnedHandle::from_raw_handle(token)
-    };
+    let token = user_token(session).context("no user is signed in")?;
     if is_elevated(&token)? {
         return Ok(token);
     }
@@ -252,10 +263,23 @@ fn own_user() -> io::Result<Vec<usize>> {
 /// The SID of the user running this process, in its string form.
 pub fn user_sid() -> io::Result<String> {
     let user = own_user()?;
+    // SAFETY: `user` holds a `TOKEN_USER` with a valid SID.
+    unsafe { sid_text((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+}
+
+pub fn is_local_system() -> io::Result<bool> {
+    let user = own_user()?;
+    // SAFETY: `user` holds a `TOKEN_USER` with a valid SID.
+    Ok(unsafe { IsWellKnownSid((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, WinLocalSystemSid) } != 0)
+}
+
+/// # Safety
+/// `sid` must point to a valid SID.
+pub unsafe fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
-    // SAFETY: `user` holds a `TOKEN_USER`, and the string ends in NUL and is freed after the copy.
+    // SAFETY: the caller vouches for `sid`, and the string ends in NUL and is freed after the copy.
     unsafe {
-        if ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
             return Err(io::Error::last_os_error());
         }
         let length = (0..).take_while(|&at| *text.add(at) != 0).count();
@@ -265,20 +289,159 @@ pub fn user_sid() -> io::Result<String> {
     }
 }
 
+fn own_session() -> io::Result<u32> {
+    let mut session = 0;
+    // SAFETY: `session` is writable.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(session)
+}
+
+/// A command that the `LocalSystem` worker runs as the signed-in user, for that user's
+/// credentials and so that a program on the user's `PATH` gets no more rights than the user.
+pub struct UserProcess {
+    process: OwnedHandle,
+    stdout: PipeReader,
+    stderr: PipeReader,
+}
+
+impl UserProcess {
+    pub fn start(command: &Command) -> io::Result<Self> {
+        Self::start_as(&user_token(own_session()?)?, command)
+    }
+
+    fn start_as(token: &OwnedHandle, command: &Command) -> io::Result<Self> {
+        let mut line = Vec::new();
+        for (index, part) in std::iter::once(command.get_program()).chain(command.get_args()).enumerate() {
+            let part: Vec<u16> = part.encode_wide().collect();
+            if part.contains(&u16::from(b'"')) || part.ends_with(&[u16::from(b'\\')]) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot quote a command argument"));
+            }
+            let spaced =
+                part.is_empty() || part.iter().any(|&unit| unit == u16::from(b' ') || unit == u16::from(b'\t'));
+            let quote = if index == 0 || spaced { "\"" } else { "" };
+            line.extend(quote.encode_utf16().chain(part).chain(quote.encode_utf16()).chain([u16::from(b' ')]));
+        }
+        line.push(0);
+        let mut variables: BTreeMap<OsString, OsString> =
+            std::env::vars_os().map(|(key, value)| (key.to_ascii_uppercase(), value)).collect();
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => variables.insert(key.to_ascii_uppercase(), value.to_owned()),
+                None => variables.remove(&key.to_ascii_uppercase()),
+            };
+        }
+        let mut environment = Vec::new();
+        for (key, value) in &variables {
+            environment.extend(key.encode_wide().chain([u16::from(b'=')]).chain(value.encode_wide()).chain([0]));
+        }
+        environment.push(0);
+        let mut desktop = wide(r"winsta0\default");
+        let stdin = std::fs::File::open("NUL")?;
+        let (stdout, child_stdout) = std::io::pipe()?;
+        let (stderr, child_stderr) = std::io::pipe()?;
+        let handles = [stdin.as_raw_handle(), child_stdout.as_raw_handle(), child_stderr.as_raw_handle()];
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop.as_mut_ptr(),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: handles[0],
+            hStdOutput: handles[1],
+            hStdError: handles[2],
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        // SAFETY: every pointer and handle outlives the calls, and both returned handles are owned.
+        unsafe {
+            for handle in handles {
+                if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if CreateProcessAsUserW(
+                token.as_raw_handle(),
+                null(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                environment.as_ptr().cast(),
+                null(),
+                &startup,
+                &mut process,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            drop(OwnedHandle::from_raw_handle(process.hThread));
+            Ok(Self { process: OwnedHandle::from_raw_handle(process.hProcess), stdout, stderr })
+        }
+    }
+
+    /// Dropping the returned future stops the process.
+    pub async fn output(self) -> io::Result<Output> {
+        let read = |pipe: PipeReader| {
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                pipe.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_OUTPUT {
+                    return Err(io::Error::other("excessive command output"));
+                }
+                Ok(bytes)
+            })
+        };
+        let (stdout, stderr) = (read(self.stdout.try_clone()?), read(self.stderr.try_clone()?));
+        let (stdout, stderr) = (stdout.await??, stderr.await??);
+        let mut code = 0;
+        // SAFETY: the handle is owned by `self`, and `code` is writable.
+        unsafe {
+            while WaitForSingleObject(self.process.as_raw_handle(), 0) != WAIT_OBJECT_0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if GetExitCodeProcess(self.process.as_raw_handle(), &mut code) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Output { status: ExitStatus::from_raw(code), stdout, stderr })
+    }
+}
+
+impl Drop for UserProcess {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by `self`. Ending a process that exited does nothing.
+        unsafe {
+            TerminateProcess(self.process.as_raw_handle(), 1);
+            WaitForSingleObject(self.process.as_raw_handle(), 5_000);
+        }
+    }
+}
+
 /// Refuses to serve as anything but `LocalSystem` on a user's desktop session, since a worker
 /// with the caller's own rights would silently lose elevated windows and the UAC prompt.
 pub(super) fn ensure_system_on_desktop() -> Result<()> {
-    let user = own_user()?;
-    let mut session = 0;
-    // SAFETY: `session` is writable, and `user` holds a `TOKEN_USER`.
-    let system = unsafe {
-        if ProcessIdToSessionId(std::process::id(), &mut session) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        IsWellKnownSid((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, WinLocalSystemSid) != 0
-    };
-    ensure!(system, "the worker is not running as LocalSystem");
+    let session = own_session()?;
+    ensure!(is_local_system()?, "the worker is not running as LocalSystem");
     ensure!(session != 0, "the worker is in session 0, which has no desktop");
     info!(session, "Worker runs as LocalSystem");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_user_process_returns_its_output_and_status_and_sees_changed_variables() {
+        let token = own_token(TOKEN_ALL_ACCESS).unwrap();
+        let shell = std::env::var_os("ComSpec").unwrap();
+        let mut command = Command::new(std::fs::canonicalize(shell).unwrap());
+        command.args(["/d", "/c", "echo %KAMIDYV_TEST%& echo problem>&2& exit 3"]).env("kamidyv_test", "set");
+        let output = UserProcess::start_as(&token, &command).unwrap().output().await.unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!((output.stdout.trim_ascii(), output.stderr.trim_ascii()), (&b"set"[..], &b"problem"[..]));
+        let missing = UserProcess::start_as(&token, &Command::new("kamidyv-no-such-program"));
+        assert_eq!(missing.err().unwrap().kind(), io::ErrorKind::NotFound);
+    }
 }

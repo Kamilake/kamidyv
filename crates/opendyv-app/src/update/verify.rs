@@ -10,6 +10,16 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 async fn output(stop: &mut (impl Future + Unpin), cmd: &mut Command) -> io::Result<Output> {
+    #[cfg(windows)]
+    if crate::service::is_local_system()? {
+        let process = crate::service::UserProcess::start(cmd.as_std())?;
+        return tokio::select! {
+            biased;
+            _ = stop => Err(io::Error::new(io::ErrorKind::Interrupted, "update interrupted")),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => Err(io::ErrorKind::TimedOut.into()),
+            result = process.output() => result,
+        };
+    }
     let mut child =
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
     let result = tokio::select! {

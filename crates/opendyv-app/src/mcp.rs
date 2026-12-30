@@ -1079,6 +1079,9 @@ fn dismiss_update() -> (Value, bool) {
     }
 }
 
+/// Tells a shared worker that an update replaced its binary.
+static REPLACED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// An update check or install. Dropping `cancel` interrupts it; an install stops only where
 /// `opendyv update` stops on a signal, so it never leaves a partly written binary.
 struct Upkeep {
@@ -1104,6 +1107,9 @@ impl Upkeep {
             match work.await {
                 Ok(Ok((data, installed))) => {
                     output.tool(&request, data, false);
+                    if installed.is_some() {
+                        REPLACED.notify_one();
+                    }
                     installed
                 }
                 Ok(Err(err)) => {

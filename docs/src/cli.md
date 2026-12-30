@@ -1378,7 +1378,12 @@ to dismiss it or to update. Each update tool returns JSON in
   provenance check's result, and the server keeps running the old version
   until you restart it. Restart it from your MCP client, for example by
   reconnecting the server. Until then, `opendyv_update` returns
-  `restart_required` without contacting GitHub.
+  `restart_required` without contacting GitHub. With the
+  [Kamidyv service](#opendyv-service-windows), the worker installs the
+  update without a UAC prompt. It runs `gh` as the signed-in user. Once no
+  task is running, it closes every MCP connection and the service starts the
+  new worker. The service process itself runs the new version after its next
+  restart.
 
 A failure returns `isError` with an `error` message. Send
 `notifications/cancelled` with the call's request ID, or close stdin, to

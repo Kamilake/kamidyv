@@ -5,17 +5,18 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{addr_of_mut, null_mut};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tempfile::{Builder, NamedTempFile};
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, IsWellKnownSid,
-    OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
+    WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -53,10 +54,19 @@ pub(super) fn preflight(dir: &Path, image: &File) -> Result<(File, File)> {
         .open(dir)?;
     private(&directory)?;
     private(image)?;
-    let lock = File::options().create(true).truncate(false).write(true).open(dir.join(".opendyv-update.lock"))?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".opendyv-update.lock"))
+        .context("cannot write to the installation directory")?;
     Ok((directory, lock))
 }
 
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+const READ_ONLY: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+
+/// Refuses a file or directory that anyone but this user, administrators and Windows can change.
 pub(super) fn private(file: &File) -> Result<()> {
     let mut token = null_mut();
     let mut user = [0usize; 32];
@@ -94,8 +104,14 @@ pub(super) fn private(file: &File) -> Result<()> {
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error as i32).into());
         }
+        let trusted = |sid: PSID| {
+            EqualSid(sid, user_sid) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || crate::service::sid_text(sid).is_ok_and(|sid| sid == TRUSTED_INSTALLER)
+        };
         let safe = !owner.is_null()
-            && EqualSid(owner, user_sid) != 0
+            && trusted(owner)
             && !acl.is_null()
             && (0..(*acl).AceCount).all(|index| {
                 let mut ace = null_mut();
@@ -104,15 +120,24 @@ pub(super) fn private(file: &File) -> Result<()> {
                 {
                     return false;
                 }
-                let sid = addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
-                EqualSid(sid, user_sid) != 0
-                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = addr_of_mut!((*ace).SidStart).cast();
+                (*ace).Mask & !READ_ONLY == 0 || trusted(sid) || IsWellKnownSid(sid, WinCreatorOwnerSid) != 0
             });
         LocalFree(descriptor);
-        ensure!(safe, "update requires a private, user-owned Windows installation, update manually");
+        ensure!(safe, "update requires a Windows installation that no other user can change, update manually");
     }
     Ok(())
+}
+
+#[test]
+fn only_a_folder_that_other_users_cannot_change_is_private() {
+    let check = |key| {
+        let folder = std::env::var_os(key).unwrap();
+        private(&File::options().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(folder).unwrap())
+    };
+    check("ProgramFiles").unwrap();
+    assert!(check("PUBLIC").is_err());
 }
 
 pub(super) fn stage(dir: &Path) -> io::Result<NamedTempFile> {

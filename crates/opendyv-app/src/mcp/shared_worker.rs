@@ -303,10 +303,18 @@ pub(crate) async fn work(stopped: impl Future<Output = ()>) -> Result<()> {
     let (stop, stopping) = watch::channel(false);
     let mut connections: Vec<std::thread::JoinHandle<()>> = Vec::new();
     info!(pid = std::process::id(), "Worker is ready");
-    tokio::pin!(stopped);
+    let replaced = async {
+        super::REPLACED.notified().await;
+        desktop.lock().await
+    };
+    tokio::pin!(stopped, replaced);
     let result = loop {
         tokio::select! {
             () = &mut stopped => break Ok(()),
+            _idle = &mut replaced => {
+                info!("An update replaced the binary; exiting so that the service starts the new one");
+                break Ok(());
+            }
             connected = listener.connect() => {
                 let next = connected.and_then(|()| listen(&name, false));
                 let pipe = match next {

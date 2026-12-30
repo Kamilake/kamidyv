@@ -47,6 +47,10 @@ pub(super) fn running() -> Result<PathBuf> {
 }
 
 pub(super) fn managed(path: &Path) -> Result<Option<&'static str>> {
+    #[cfg(windows)]
+    if crate::service::owns(path) {
+        return Ok(None);
+    }
     if let Some(manager) = classify(
         path,
         |key| env::var_os(key),

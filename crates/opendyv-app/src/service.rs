@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 
 mod desktop;
 
-pub use desktop::user_sid;
+pub use desktop::{UserProcess, is_local_system, sid_text, user_sid};
 
 const NAME: &str = "Kamidyv";
 const DISPLAY: &str = "Kamidyv Desktop Worker";
@@ -137,6 +137,11 @@ fn program_files() -> Result<PathBuf> {
         .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion", KEY_READ | KEY_WOW64_64KEY)?;
     let root: OsString = key.get_value("ProgramFilesDir")?;
     Ok(root.into())
+}
+
+/// Whether `exe`, a canonical path, is in the directory that the service is installed from.
+pub fn owns(exe: &Path) -> bool {
+    program_files().and_then(|root| Ok(root.canonicalize()?)).is_ok_and(|root| exe.parent() == Some(&root.join(NAME)))
 }
 
 /// The secret that the worker and MCP clients prove to each other that they hold.

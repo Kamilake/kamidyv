@@ -163,6 +163,10 @@ pub async fn run(args: Args) -> Result<ExitCode> {
             apply::apply(install, &releases, &asset, &target, interrupted, |note| println!("{note}")).await?;
             check::installed_over(&target);
             println!("Updated opendyv to {target}.");
+            #[cfg(windows)]
+            if crate::service::owns(&install::running()?) {
+                println!("Run `service stop` and `service start` to run it in the Kamidyv service.");
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
