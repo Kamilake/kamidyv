@@ -3443,6 +3443,7 @@ dependencies = [
  "opendyv-platform",
  "opendyv-protocol",
  "opendyv-transceiver",
+ "png",
  "reqwest",
  "same-file",
  "semver",

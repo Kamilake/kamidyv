@@ -1060,15 +1060,16 @@ opendyv procedure verify procedure.json --bindings live.json
 ### `opendyv service` (Windows)
 
 The optional **Kamidyv** service lets Skydive use elevated windows, such as
-Task Manager, without a UAC prompt each time an MCP client starts. It runs as
+Task Manager, and see and answer UAC prompts on the secure desktop. It runs as
 `LocalSystem` from boot and only keeps one worker running in the active
-desktop session, with the signed-in user's administrator token. That user has
-to be an administrator. Every `opendyv mcp` process connects to this worker,
-which does all the capture and input.
+desktop session. The worker also runs as `LocalSystem`, with the signed-in
+user's environment, sign-in and settings. That user has to be an
+administrator. Every `opendyv mcp` process connects to this worker, which does
+all the capture and input.
 
 Any program in a signed-in desktop session can connect to the worker and so
-control the desktop with administrator rights. There is no further
-authentication yet. The worker still waits at the UAC secure desktop and the
+control the desktop with `LocalSystem` rights, which includes accepting a UAC
+prompt. There is no further authentication yet. The worker still waits at the
 lock screen.
 
 Place the standalone executable in the administrator-managed `Kamidyv`
@@ -1239,7 +1240,9 @@ return, including at startup. Respond to the prompt locally. opendyv does not
 capture or control the secure desktop or request elevation on startup. While
 waiting, task commands and timers pause, but MCP cancellation still works.
 Capture resumes with a new keyframe. A manual pause remains in effect until
-you resume it. An unrelated capture failure still ends the task.
+you resume it. An unrelated capture failure still ends the task. With the
+[Kamidyv service](#opendyv-service-windows), the task goes on at a UAC prompt,
+which Skydive sees and controls, and waits only at the lock screen.
 
 A local `--confirm-on-*` privacy gate still uses `elicitation/create` to ask
 you, without naming the target app or window title. On Linux, on macOS, in a

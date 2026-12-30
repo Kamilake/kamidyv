@@ -1,4 +1,4 @@
-//! Starts the elevated worker in the signed-in user's session, from the service in session 0.
+//! Starts the `LocalSystem` worker in the signed-in user's session, from the service in session 0.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -10,8 +10,9 @@ use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenElevation,
-    TokenLinkedToken,
+    DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityImpersonation, SetTokenInformation,
+    TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::RemoteDesktop::{
@@ -48,7 +49,7 @@ pub(super) fn supervise(stop: &Receiver<()>) -> Option<Worker> {
         if let (None, Some(session)) = (&worker, session) {
             match Worker::start(session) {
                 Ok(started) => {
-                    info!(pid = started.pid, session, "Started the elevated worker");
+                    info!(pid = started.pid, session, "Started the worker");
                     last_error.clear();
                     worker = Some(started);
                 }
@@ -76,7 +77,9 @@ pub(super) struct Worker {
 
 impl Worker {
     fn start(session: u32) -> Result<Self> {
-        let token = elevated_token(session)?;
+        // The worker gets this user's variables, such as a proxy and the profile folders.
+        let user = elevated_token(session)?;
+        let token = system_token(session)?;
         let exe = std::env::current_exe()?;
         let exe = exe.to_str().context("the service path is not valid Unicode")?;
         let mut command = wide(&format!("\"{exe}\" service worker --service-pid {}", std::process::id()));
@@ -90,7 +93,7 @@ impl Worker {
         let mut environment = null_mut();
         // SAFETY: every pointer outlives the calls, and both returned handles are owned below.
         unsafe {
-            if CreateEnvironmentBlock(&mut environment, token.as_raw_handle(), 0) == 0 {
+            if CreateEnvironmentBlock(&mut environment, user.as_raw_handle(), 0) == 0 {
                 return Err(io::Error::last_os_error()).context("cannot read the user environment");
             }
             let created = CreateProcessAsUserW(
@@ -202,22 +205,56 @@ fn elevated_token(session: u32) -> Result<OwnedHandle> {
     Ok(linked)
 }
 
-/// Refuses to serve with the caller's own rights or outside a desktop session.
-pub(super) fn ensure_elevated_desktop() -> Result<()> {
-    let (mut token, mut session) = (null_mut(), 0);
-    // SAFETY: both out-pointers are writable, and the token handle is owned at once.
-    let token = unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+fn own_token(access: u32) -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: `token` is writable, and the returned handle is owned at once.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), access, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+/// The service's own `LocalSystem` token, moved to the user's session so that its process can
+/// open that session's desktops, the UAC secure desktop among them.
+fn system_token(session: u32) -> Result<OwnedHandle> {
+    let own = own_token(TOKEN_DUPLICATE)?;
+    let mut copy = null_mut();
+    // SAFETY: every pointer outlives the calls, and the new handle is owned at once.
+    unsafe {
+        let source = own.as_raw_handle();
+        if DuplicateTokenEx(source, TOKEN_ALL_ACCESS, null(), SecurityImpersonation, TokenPrimary, &mut copy) == 0 {
+            return Err(io::Error::last_os_error()).context("cannot copy the service token");
+        }
+        let copy = OwnedHandle::from_raw_handle(copy);
+        let size = size_of::<u32>() as u32;
+        if SetTokenInformation(copy.as_raw_handle(), TokenSessionId, (&raw const session).cast(), size) == 0 {
+            return Err(io::Error::last_os_error()).context("cannot move the service token to the user's session");
+        }
+        Ok(copy)
+    }
+}
+
+/// Refuses to serve as anything but `LocalSystem` on a user's desktop session, since a worker
+/// with the caller's own rights would silently lose elevated windows and the UAC prompt.
+pub(super) fn ensure_system_on_desktop() -> Result<()> {
+    let token = own_token(TOKEN_QUERY)?;
+    let mut user = [0usize; 16];
+    let (mut length, mut session) = (0, 0);
+    // SAFETY: the buffer is writable for its size and aligned for the `TOKEN_USER` Windows writes.
+    let system = unsafe {
+        let size = size_of_val(&user) as u32;
+        if GetTokenInformation(token.as_raw_handle(), TokenUser, user.as_mut_ptr().cast(), size, &mut length) == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let token = OwnedHandle::from_raw_handle(token);
         if ProcessIdToSessionId(std::process::id(), &mut session) == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        token
+        IsWellKnownSid((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, WinLocalSystemSid) != 0
     };
-    ensure!(is_elevated(&token)?, "the worker is not elevated");
+    ensure!(system, "the worker is not running as LocalSystem");
     ensure!(session != 0, "the worker is in session 0, which has no desktop");
-    info!(session, "Worker is elevated");
+    info!(session, "Worker runs as LocalSystem");
     Ok(())
 }

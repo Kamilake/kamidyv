@@ -75,7 +75,10 @@ impl Client {
 
     /// Without a `worker`, uses the installed service and the user's own credentials.
     async fn spawn(explicit_off: bool, video: bool, worker: Option<&str>, dry_run: bool) -> Self {
-        let peer = MockPeer::new();
+        Self::spawn_with(MockPeer::new(), explicit_off, video, worker, dry_run).await
+    }
+
+    async fn spawn_with(peer: MockPeer, explicit_off: bool, video: bool, worker: Option<&str>, dry_run: bool) -> Self {
         let answerer = Arc::new(RecordingAnswerer { peer: peer.clone(), context: Mutex::default() });
         let server = MockServer::start(MockConfig { answerer: answerer.clone(), ..Default::default() }).await.unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_opendyv"));
@@ -510,6 +513,82 @@ async fn the_installed_worker_clicks_task_manager_but_a_standalone_run_cannot() 
         client.finish().await;
         assert_eq!(focused, path == "service", "{path}");
     }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "raises a UAC prompt and dismisses it with Escape; needs the Kamidyv service"]
+async fn the_installed_worker_sees_the_uac_prompt_and_can_dismiss_it() {
+    let frames = Arc::new(Mutex::new((0usize, 0.0)));
+    let seen = Arc::clone(&frames);
+    let picture = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&picture);
+    let peer = MockPeer::inspecting_frames(Arc::new(move |frame| {
+        *seen.lock().unwrap() = (frame.index, frame.mean_luma);
+        *kept.lock().unwrap() = Some(frame.rgb.clone());
+        Ok(())
+    }));
+    let mut client = Client::spawn_with(peer, true, true, None, false).await;
+    let call = json!({"name":"skydive_task","arguments":{"prompt":"test"}});
+    client.send(json!({"id":10,"method":"tools/call","params":call})).await;
+    client.peer.wait_for_received(1, WAIT).await.unwrap();
+    client.peer.wait_until(WAIT, |obs| obs.video.first().is_some_and(|video| video.frames >= 2)).await.unwrap();
+
+    // `cmd /c exit` does nothing if the prompt is accepted by mistake.
+    let prompt = "Start-Process cmd.exe -ArgumentList '/c exit' -Verb RunAs -WindowStyle Hidden";
+    let mut elevation =
+        Command::new("powershell.exe").args(["-NoProfile", "-Command", prompt]).kill_on_drop(true).spawn().unwrap();
+    let on_user_desktop = || opendyv_platform::desktop_receives_input().unwrap();
+    let shown = timeout(WAIT, async {
+        while on_user_desktop() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(shown.is_ok(), "no UAC prompt took over the desktop");
+
+    let before = *frames.lock().unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = *frames.lock().unwrap();
+    let during = after.0 - before.0;
+    eprintln!("frames decoded while the UAC prompt was up: {during}, mean luma {:.1} -> {:.1}", before.1, after.1);
+    let shot = picture.lock().unwrap().take().unwrap();
+    let rgb: Vec<u8> = (0..shot.height)
+        .flat_map(|y| (0..shot.width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            let pixel = shot.pixel(x, y);
+            [pixel.r, pixel.g, pixel.b]
+        })
+        .collect();
+    let path = std::env::temp_dir().join("kamidyv-uac-prompt.png");
+    let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), shot.width, shot.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().unwrap().write_image_data(&rgb).unwrap();
+    eprintln!("the last picture sent during the prompt: {}", path.display());
+
+    let key: Value = serde_json::to_value(opendyv_protocol::parse_dsl_line("press escape").unwrap()).unwrap();
+    let pressed = client.batch(1, &[key]).await;
+    let dismissed = timeout(Duration::from_secs(5), async {
+        while !on_user_desktop() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok();
+    eprintln!("Escape reported {pressed:?}, prompt dismissed by it: {dismissed}");
+    if !dismissed {
+        eprintln!("the prompt is still up: answer it by hand");
+    }
+    let declined = timeout(Duration::from_secs(60), elevation.wait()).await;
+    client.batch(2, &[json!({"type":"task.finish"})]).await;
+    client.response(10).await;
+    client.finish().await;
+    assert!(during > 0, "the worker sent no picture of the UAC prompt");
+    assert!(dismissed, "Escape did not reach the UAC prompt");
+    assert!(
+        declined.is_ok_and(|status| status.is_ok_and(|status| !status.success())),
+        "the elevation was not declined"
+    );
 }
 
 #[tokio::test]

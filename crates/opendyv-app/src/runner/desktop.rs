@@ -2,7 +2,12 @@ use super::*;
 
 const POLL: Duration = Duration::from_millis(50);
 
+/// Whether Skydive can see and use the desktop shown now: the session's own, or for the
+/// service's worker also the UAC prompt.
 fn active() -> Result<bool, PlatformError> {
+    if let Some(usable) = opendyv_platform::followed_desktop_is_usable() {
+        return Ok(usable);
+    }
     opendyv_platform::desktop_receives_input()
         .map_err(|err| PlatformError::Capture(format!("cannot check Windows desktop: {err}")))
 }

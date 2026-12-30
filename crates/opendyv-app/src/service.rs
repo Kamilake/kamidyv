@@ -40,6 +40,25 @@ pub enum Action {
     },
 }
 
+/// Where `directories` finds a user's sign-in and settings, as a variable to set, the variable
+/// that holds the folder's root, and the path below it.
+const USER_FOLDERS: [(&str, &str, &str); 2] =
+    [("CODEX_HOME", "USERPROFILE", ".codex"), ("OPENDYV_CONFIG_DIR", "APPDATA", r"opendyv\config")];
+
+/// Points the `LocalSystem` worker at the folders of the user whose environment it was started
+/// with, since its own account has a profile of its own. Call before any other thread starts.
+pub fn adopt_user_folders(action: Option<&Action>) {
+    if !matches!(action, Some(Action::Worker { service_pid: Some(_) })) {
+        return;
+    }
+    for (key, root, path) in USER_FOLDERS {
+        if let (None, Some(root)) = (std::env::var_os(key), std::env::var_os(root)) {
+            // SAFETY: `main` calls this before it starts a thread.
+            unsafe { std::env::set_var(key, PathBuf::from(root).join(path)) };
+        }
+    }
+}
+
 /// The service and its worker have no console, so they log beside the binary.
 pub fn log_file(action: Option<&Action>) -> Option<std::fs::File> {
     let name = match action {
@@ -77,7 +96,8 @@ async fn worker(service_pid: Option<u32>) -> Result<()> {
     let Some(pid) = service_pid else {
         return crate::mcp::shared_worker::work(std::future::pending()).await;
     };
-    desktop::ensure_elevated_desktop()?;
+    desktop::ensure_system_on_desktop()?;
+    opendyv_platform::follow_input_desktop();
     let service = open(ServiceAccess::empty())?.context("the service is not installed")?;
     let stopped = async {
         while service.query_status().is_ok_and(|status| status.process_id == Some(pid)) {
@@ -245,16 +265,22 @@ mod tests {
         let info = registration(root.join(r"Kamidyv\kamidyv.exe"), root).unwrap();
         assert_eq!(info.start_type, ServiceStartType::AutoStart);
         assert_eq!(info.service_type, ServiceType::OWN_PROCESS);
-        assert_eq!(info.account_name, None);
+        assert_eq!(info.account_name, None, "LocalSystem");
         assert_eq!(info.launch_arguments, [OsString::from("service")]);
     }
 
     #[test]
-    fn a_worker_without_administrator_rights_refuses_to_serve() {
-        // An elevated test run has nothing to refuse.
-        if let Err(err) = desktop::ensure_elevated_desktop() {
-            assert!(err.to_string().contains("not elevated"), "{err}");
-        }
+    fn a_worker_that_is_not_local_system_refuses_to_serve() {
+        let err = desktop::ensure_system_on_desktop().unwrap_err().to_string();
+        assert!(err.contains("LocalSystem"), "{err}");
+    }
+
+    #[test]
+    fn a_user_folder_is_adopted_only_by_the_services_worker() {
+        assert!(USER_FOLDERS.iter().all(|(key, root, _)| key != root && std::env::var_os(root).is_some()));
+        adopt_user_folders(Some(&Action::Worker { service_pid: None }));
+        adopt_user_folders(Some(&Action::Status));
+        assert!(std::env::var_os("OPENDYV_CONFIG_DIR").is_none());
     }
 
     #[test]

@@ -506,12 +506,19 @@ fn exit_with_notice(err: clap::Error, top_level: bool) -> ! {
     err.exit()
 }
 
-#[tokio::main]
-async fn main() -> Result<ExitCode> {
+fn main() -> Result<ExitCode> {
     let packaged = update::packaged()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let top_level = args.iter().skip(1).all(|arg| arg.to_str().is_some_and(|arg| arg.starts_with('-')));
     let command = launch_command(args, packaged).unwrap_or_else(|err| exit_with_notice(err, top_level));
+    #[cfg(windows)]
+    if let Commands::Service { action } = &command {
+        service::adopt_user_folders(action.as_ref());
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(command, packaged))
+}
+
+async fn run(command: Commands, packaged: bool) -> Result<ExitCode> {
     if let Some(privacy) = match &command {
         Commands::Run(SessionArgs { privacy, .. })
         | Commands::Gui(GuiArgs { args: SessionArgs { privacy, .. }, .. })
