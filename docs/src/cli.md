@@ -1067,10 +1067,12 @@ user's environment, sign-in and settings. That user has to be an
 administrator. Every `opendyv mcp` process connects to this worker, which does
 all the capture and input.
 
-Any program in a signed-in desktop session can connect to the worker and so
-control the desktop with `LocalSystem` rights, which includes accepting a UAC
-prompt. There is no further authentication yet. The worker still waits at the
-lock screen.
+`service install` writes a random `worker.key` beside the binary. Only
+administrators and the user who installed the service can read it. The worker
+and each `opendyv mcp` process prove to each other that they hold this key
+before any request is sent. Any program running as that user can read the key
+and so control the desktop with `LocalSystem` rights, which includes accepting
+a UAC prompt. The worker still waits at the lock screen.
 
 Place the standalone executable in the administrator-managed `Kamidyv`
 directory directly under Program Files. The installer registers the current
@@ -1085,8 +1087,8 @@ PowerShell for changes; `status` also works in a regular terminal.
 `service install` registers and starts the service. `service stop` also stops
 the worker, which cancels the active task and sends its final reply first.
 Restart MCP clients after installing, starting or removing the service.
-`service uninstall` stops the service and removes its registration, not its
-files. The service and the worker write `service.log` and `worker.log` beside
+`service uninstall` stops the service and removes its registration and key, not
+its other files. The service and the worker write `service.log` and `worker.log` beside
 the binary, starting over each time. The bare `service` command is the Windows
 Service Control Manager entry point, not a console daemon.
 

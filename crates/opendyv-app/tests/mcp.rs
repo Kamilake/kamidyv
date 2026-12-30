@@ -16,8 +16,13 @@ const TOKEN: &str = "synthetic-mcp-token";
 const ACCOUNT: &str = "synthetic-mcp-account";
 const WAIT: Duration = Duration::from_secs(15);
 const WORKER_PIPE: &str = "OPENDYV_WORKER_PIPE";
+const WORKER_KEY: &str = "OPENDYV_WORKER_KEY";
 /// Keeps a test off the service that may be installed on this computer.
 const STANDALONE: &str = "";
+
+fn key_file(pipe: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("{}.key", pipe.rsplit('\\').next().unwrap()))
+}
 
 fn ready(id: &str, kind: CommandKind) -> CommandUpdate {
     let mut command = CommandBody::empty(kind);
@@ -87,9 +92,11 @@ impl Client {
             cmd.arg("--dry-run");
         }
         match worker {
-            Some(pipe) => {
-                cmd.env(WORKER_PIPE, pipe).env("OPENDYV_ACCESS_TOKEN", TOKEN).env("OPENDYV_ACCOUNT_ID", ACCOUNT)
-            }
+            Some(pipe) => cmd
+                .env(WORKER_PIPE, pipe)
+                .env(WORKER_KEY, key_file(pipe))
+                .env("OPENDYV_ACCESS_TOKEN", TOKEN)
+                .env("OPENDYV_ACCOUNT_ID", ACCOUNT),
             None => cmd.env_remove(WORKER_PIPE).env_remove("OPENDYV_ACCESS_TOKEN").env_remove("OPENDYV_ACCOUNT_ID"),
         };
         if !video {
@@ -652,9 +659,11 @@ struct Worker {
 impl Worker {
     fn start() -> Self {
         let pipe = format!(r"\\.\pipe\opendyv-test-{}", uuid::Uuid::new_v4());
+        std::fs::write(key_file(&pipe), "k".repeat(64)).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
             .args(["service", "worker"])
             .env(WORKER_PIPE, &pipe)
+            .env(WORKER_KEY, key_file(&pipe))
             .env("OPENDYV_ACCESS_TOKEN", TOKEN)
             .env("OPENDYV_ACCOUNT_ID", ACCOUNT)
             .env_remove("MYDIVE_ACCESS_TOKEN")
@@ -667,6 +676,34 @@ impl Worker {
             .unwrap();
         Self { child, pipe }
     }
+}
+
+#[cfg(windows)]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(key_file(&self.pipe));
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_client_with_another_key_is_not_served() {
+    let worker = Worker::start();
+    let folder = tempfile::tempdir().unwrap();
+    let key = folder.path().join("other.key");
+    std::fs::write(&key, "x".repeat(64)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_opendyv"))
+        .args(["mcp", "--dry-run", "--no-video"])
+        .env(WORKER_PIPE, &worker.pipe)
+        .env(WORKER_KEY, &key)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(WAIT, output).await.unwrap().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(stderr.contains("worker key"), "{stderr}");
+    check_task_finish(&worker.pipe).await;
 }
 
 #[cfg(windows)]
@@ -701,6 +738,7 @@ async fn a_worker_refuses_a_client_with_its_own_credentials() {
     let output = Command::new(env!("CARGO_BIN_EXE_opendyv"))
         .args(["mcp", "--dry-run", "--no-video"])
         .env(WORKER_PIPE, &worker.pipe)
+        .env(WORKER_KEY, key_file(&worker.pipe))
         .env("OPENDYV_ACCESS_TOKEN", "synthetic-other-token")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -734,6 +772,7 @@ async fn an_oversized_request_ends_the_proxy_with_stdin_open() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendyv"))
         .args(["mcp", "--dry-run", "--no-video", "--no-audio"])
         .env(WORKER_PIPE, &worker.pipe)
+        .env(WORKER_KEY, key_file(&worker.pipe))
         .env("OPENDYV_ACCESS_TOKEN", TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

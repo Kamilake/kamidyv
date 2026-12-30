@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use tracing::{info, warn};
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, SecurityImpersonation, SetTokenInformation,
     TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
@@ -236,18 +237,41 @@ fn system_token(session: u32) -> Result<OwnedHandle> {
     }
 }
 
+/// The `TOKEN_USER` of this process, on the heap because it points into itself.
+fn own_user() -> io::Result<Vec<usize>> {
+    let token = own_token(TOKEN_QUERY)?;
+    let mut user = vec![0usize; 16];
+    let mut length = 0;
+    let size = size_of_val(user.as_slice()) as u32;
+    // SAFETY: the buffer is writable for its size and aligned for the `TOKEN_USER` Windows writes.
+    let read =
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, user.as_mut_ptr().cast(), size, &mut length) };
+    if read == 0 { Err(io::Error::last_os_error()) } else { Ok(user) }
+}
+
+/// The SID of the user running this process, in its string form.
+pub fn user_sid() -> io::Result<String> {
+    let user = own_user()?;
+    let mut text = null_mut();
+    // SAFETY: `user` holds a `TOKEN_USER`, and the string ends in NUL and is freed after the copy.
+    unsafe {
+        if ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
+
 /// Refuses to serve as anything but `LocalSystem` on a user's desktop session, since a worker
 /// with the caller's own rights would silently lose elevated windows and the UAC prompt.
 pub(super) fn ensure_system_on_desktop() -> Result<()> {
-    let token = own_token(TOKEN_QUERY)?;
-    let mut user = [0usize; 16];
-    let (mut length, mut session) = (0, 0);
-    // SAFETY: the buffer is writable for its size and aligned for the `TOKEN_USER` Windows writes.
+    let user = own_user()?;
+    let mut session = 0;
+    // SAFETY: `session` is writable, and `user` holds a `TOKEN_USER`.
     let system = unsafe {
-        let size = size_of_val(&user) as u32;
-        if GetTokenInformation(token.as_raw_handle(), TokenUser, user.as_mut_ptr().cast(), size, &mut length) == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
         if ProcessIdToSessionId(std::process::id(), &mut session) == 0 {
             return Err(io::Error::last_os_error().into());
         }

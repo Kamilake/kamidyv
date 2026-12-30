@@ -14,6 +14,8 @@ use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 
 mod desktop;
 
+pub use desktop::user_sid;
+
 const NAME: &str = "Kamidyv";
 const DISPLAY: &str = "Kamidyv Desktop Worker";
 const TRANSITION: Duration = Duration::from_secs(30);
@@ -127,14 +129,23 @@ fn registration(exe: PathBuf, program_files: &Path) -> Result<ServiceInfo> {
     })
 }
 
-fn install() -> Result<Service> {
+fn program_files() -> Result<PathBuf> {
     use winreg::RegKey;
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
 
     let key = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion", KEY_READ | KEY_WOW64_64KEY)?;
     let root: OsString = key.get_value("ProgramFilesDir")?;
-    let info = registration(std::env::current_exe()?.canonicalize()?, &PathBuf::from(root).canonicalize()?)?;
+    Ok(root.into())
+}
+
+/// The secret that the worker and MCP clients prove to each other that they hold.
+pub fn key_file() -> Result<PathBuf> {
+    Ok(program_files()?.join(NAME).join("worker.key"))
+}
+
+fn install() -> Result<Service> {
+    let info = registration(std::env::current_exe()?.canonicalize()?, &program_files()?.canonicalize()?)?;
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -181,7 +192,11 @@ pub async fn run(action: Option<Action>) -> Result<()> {
         Action::Uninstall => ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_CONFIG,
         Action::Install => {
             let service = install()?;
-            if let Err(err) = transition(&service, ServiceState::Running).await {
+            let started = async {
+                crate::mcp::shared_worker::create_key(&key_file()?, &user_sid()?)?;
+                transition(&service, ServiceState::Running).await
+            };
+            if let Err(err) = started.await {
                 if service.query_status()?.current_state == ServiceState::Stopped {
                     service.delete()?;
                 }
@@ -205,6 +220,12 @@ pub async fn run(action: Option<Action>) -> Result<()> {
         transition(&service, target).await?;
         if matches!(action, Action::Uninstall) {
             service.delete()?;
+            match std::fs::remove_file(key_file()?) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(err).context("cannot delete the worker key");
+                }
+                _ => {}
+            }
             println!("{NAME}: marked for removal");
             return Ok(());
         }

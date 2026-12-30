@@ -3437,6 +3437,7 @@ dependencies = [
  "eframe",
  "enigo",
  "flate2",
+ "hmac",
  "libc",
  "opendyv-auth",
  "opendyv-lab",
