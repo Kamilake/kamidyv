@@ -1122,6 +1122,8 @@ fn run_input_worker(
                 Err(_) => break,
             }
         };
+        #[cfg(target_os = "windows")]
+        crate::input_desktop::attach_thread();
         match req {
             WorkerRequest::Execute { teardown_epoch: epoch, cancellation, cmd, consent, lens, reply } => {
                 let teardown = || {

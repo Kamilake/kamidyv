@@ -7,6 +7,10 @@ mod gdi;
 pub use gdi::desktop_receives_input;
 pub mod ghost;
 pub mod input;
+#[cfg(target_os = "windows")]
+mod input_desktop;
+#[cfg(target_os = "windows")]
+pub use input_desktop::{follow_input_desktop, followed_desktop_is_usable};
 pub mod lens;
 mod linux_evdev;
 pub mod linux_probe;

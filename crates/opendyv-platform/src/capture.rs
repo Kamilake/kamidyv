@@ -1539,6 +1539,8 @@ mod xcap_backend {
         }
 
         fn capture_rgba(&mut self, _cancel: Option<&AtomicBool>) -> Result<CapturedFrame, PlatformError> {
+            #[cfg(target_os = "windows")]
+            crate::input_desktop::attach_thread();
             let monitor = self
                 .monitor
                 .as_ref()
