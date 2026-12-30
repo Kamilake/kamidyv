@@ -137,7 +137,7 @@ lock the installation or preserve its permissions, the update stops.
 1. opendyv downloads the matching archive and checks its SHA-256 digest
    against the release's `SHA256SUMS`.
 2. If `gh` is signed in to github.com, opendyv runs `gh attestation verify`
-   on the archive for `OttoOps/opendyv`. If `gh` is missing or confirms
+  on the archive for `Kamilake/kamidyv`. If `gh` is missing or confirms
    you're signed out, opendyv prints why it skipped this check and
    continues. The update stops if `gh` is broken, reports an unknown
    version or one older than 2.49.0, can't determine your sign-in status
@@ -147,9 +147,11 @@ lock the installation or preserve its permissions, the update stops.
    staged copy against that hash before replacing the installed binary.
 
 opendyv checks that the installation path still points to the same file,
-then replaces it with an atomic rename in the same directory. If the
-update fails or stops before the rename, the previous binary stays in
-place. opendyv keeps no backup after the rename.
+then tries an atomic rename in the same directory. If Windows refuses to
+overwrite a running executable, opendyv moves it aside before publishing the
+verified file and restores it if publication fails. A crash between the two
+renames can leave the original under an `.opendyv-recovery-<UUID>` suffix.
+The old executable can remain on disk while processes are using it.
 
 ### `opendyv doctor`
 

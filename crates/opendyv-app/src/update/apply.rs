@@ -97,6 +97,9 @@ pub(super) async fn apply(
         _ = &mut interrupted => bail!("update interrupted"),
         _ = tokio::task::yield_now() => {
             install.check_target()?;
+            #[cfg(windows)]
+            return replace(staged, &install.path).context("cannot replace opendyv");
+            #[cfg(unix)]
             replace(staged, &install.path).context("cannot replace opendyv, previous installation unchanged")
         }
     }

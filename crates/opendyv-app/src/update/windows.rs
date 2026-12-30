@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -7,7 +7,7 @@ use std::ptr::{addr_of_mut, null_mut};
 
 use anyhow::{Context, Result, ensure};
 use tempfile::{Builder, NamedTempFile};
-use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_EXECUTE, GENERIC_READ, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, IsWellKnownSid,
@@ -151,7 +151,32 @@ pub(super) fn stage(dir: &Path) -> io::Result<NamedTempFile> {
     })
 }
 
-pub(super) fn replace(staged: NamedTempFile, target: &Path) -> std::io::Result<()> {
+pub(super) fn replace(staged: NamedTempFile, target: &Path) -> Result<()> {
+    match rename(staged.as_file(), target, true) {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            let previous = target.with_extension(format!("opendyv-recovery-{}", uuid::Uuid::new_v4()));
+            swap(target, &previous, || rename(staged.as_file(), target, false))
+        }
+        result => Ok(result?),
+    }
+}
+
+fn swap(target: &Path, previous: &Path, publish: impl FnOnce() -> io::Result<()>) -> Result<()> {
+    fs::rename(target, previous).context("cannot move the running executable aside")?;
+    if let Err(error) = publish() {
+        fs::rename(previous, target).with_context(|| {
+            format!("installation failed ({error}); restore the previous executable from {}", previous.display())
+        })?;
+        return Err(error).context("previous installation restored");
+    }
+    let retired = target.with_extension("opendyv-old");
+    if fs::remove_file(previous).is_err() && fs::rename(previous, &retired).is_err() {
+        tracing::warn!(path = %previous.display(), "Could not clean up the previous executable");
+    }
+    Ok(())
+}
+
+fn rename(file: &File, target: &Path, overwrite: bool) -> io::Result<()> {
     use std::mem::{offset_of, size_of, size_of_val};
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle};
@@ -159,7 +184,6 @@ pub(super) fn replace(staged: NamedTempFile, target: &Path) -> std::io::Result<(
         FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
     };
 
-    let file = staged.as_file();
     let name: Vec<u16> = target.as_os_str().encode_wide().collect();
     let length = size_of_val(name.as_slice());
     let bytes = size_of::<FILE_RENAME_INFO>() + length;
@@ -167,7 +191,8 @@ pub(super) fn replace(staged: NamedTempFile, target: &Path) -> std::io::Result<(
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // FILE_RENAME_INFO ends in a variable-length UTF-16 name. The zeroed allocation is pointer-aligned.
     let ok = unsafe {
-        (*info).Anonymous.Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
+        (*info).Anonymous.Flags =
+            if overwrite { FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_REPLACE_IF_EXISTS } else { 0 };
         (*info).FileNameLength = length as u32;
         let dest = info.byte_add(offset_of!(FILE_RENAME_INFO, FileName)).cast::<u16>();
         dest.copy_from_nonoverlapping(name.as_ptr(), name.len());
@@ -175,6 +200,48 @@ pub(super) fn replace(staged: NamedTempFile, target: &Path) -> std::io::Result<(
     };
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_publication_restores_the_executable() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let target = folder.path().join("running.exe");
+    let previous = folder.path().join("previous");
+    fs::write(&target, b"original")?;
+    let result = swap(&target, &previous, || Err(io::ErrorKind::PermissionDenied.into()));
+    assert!(result.is_err());
+    assert_eq!(fs::read(target)?, b"original");
+    assert!(!previous.exists());
+    Ok(())
+}
+
+#[test]
+fn replace_an_executable_while_it_is_running() -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let folder = tempfile::tempdir()?;
+    let dir = folder.path().canonicalize()?;
+    let target = dir.join("running.exe");
+    let sort = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe");
+    for running in [false, true] {
+        std::fs::copy(&sort, &target)?;
+        let image = same_file::Handle::from_path(&target)?;
+        let _guard = preflight(&dir, image.as_file())?;
+        let mut staged = stage(&dir)?;
+        staged.write_all(b"new version")?;
+        staged.as_file().sync_all()?;
+        let child = running.then(|| Command::new(&target).stdin(Stdio::piped()).spawn()).transpose()?;
+        let result = replace(staged, &target);
+        if let Some(mut child) = child {
+            let status = child.try_wait()?;
+            child.wait()?;
+            assert!(status.is_none());
+        }
+        result.with_context(|| format!("replace with running={running}"))?;
+        assert_eq!(std::fs::read(&target)?, b"new version");
     }
     Ok(())
 }
