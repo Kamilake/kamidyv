@@ -1057,6 +1057,32 @@ check establishes.
 opendyv procedure verify procedure.json --bindings live.json
 ```
 
+### `opendyv service` (Windows)
+
+The optional **Kamidyv** service runs under `LocalService` and starts at boot.
+It coordinates the lifetime of MCP connections using a local control pipe.
+It does not receive MCP messages, credentials or video. The MCP proxy still
+starts the worker in the caller's session with the caller's permissions.
+This does not enable elevated input or change secure desktop behavior.
+
+Place the standalone executable in the administrator-managed `Kamidyv`
+directory directly under Program Files. The installer registers the current
+binary in place, so do not move it after installation. Use an administrator
+PowerShell for changes; `status` also works in a regular terminal.
+
+```powershell
+& "$env:ProgramFiles\Kamidyv\opendyv.exe" service install
+& "$env:ProgramFiles\Kamidyv\opendyv.exe" service status
+```
+
+`service install` registers and starts the service. `service stop` closes
+its control connections, causing attached proxies to cancel active tasks,
+drain their final replies and exit. `service start` enables coordination for
+new MCP processes. Restart existing MCP clients to switch modes.
+`service uninstall` stops the service and removes its registration, not its
+files. The bare `service` command is the Windows Service Control Manager
+entry point, not a console daemon.
+
 ### `opendyv mcp`
 
 Register opendyv as a local Model Context Protocol server. Start with
@@ -1073,13 +1099,17 @@ registration also shares your screen with Skydive during each task.
 claude mcp add opendyv-live -- opendyv mcp
 ```
 
-On Windows, `opendyv mcp --local-worker` tests the same MCP interface in
-two processes. The stdio proxy starts one child with the same user, privileges,
+On Windows, `opendyv mcp` checks the Kamidyv service once at startup. If it
+is missing or stopped, MCP runs in one process as before. If it is running,
+the proxy verifies the control pipe's server PID against Windows and checks
+the protocol version. Connection or verification errors fail startup.
+`opendyv mcp --local-worker` forces two processes without service discovery.
+The stdio proxy starts one child with the same user, privileges,
 working directory and MCP flags. It forwards requests and responses over two
 local named pipes. Closing stdin ends the task as usual and lets the worker
 send its final response before both processes exit. This experimental option
-does not install a service, elevate permissions or change UAC behavior. Omit
-it to run in one process. To try it without screen sharing, audio or input:
+does not install a service, elevate permissions or change UAC behavior.
+To try it without screen sharing, audio or input:
 
 ```powershell
 opendyv mcp --local-worker --dry-run --no-video --no-audio

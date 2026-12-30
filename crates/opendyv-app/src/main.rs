@@ -7,6 +7,8 @@ mod privacy_args;
 mod privacy_cli;
 pub mod procedure;
 mod runner;
+#[cfg(windows)]
+mod service;
 mod update;
 
 use std::fmt::Write as _;
@@ -79,6 +81,12 @@ enum Commands {
     Gui(GuiArgs),
     #[command(about = "Serve Skydive tasks and diagnostics over MCP stdio (live input unless --dry-run)")]
     Mcp(McpArgs),
+    #[cfg(windows)]
+    #[command(about = "Run or manage the Kamidyv Windows service")]
+    Service {
+        #[command(subcommand)]
+        action: Option<service::Action>,
+    },
     #[command(
         about = "Fork a saved workspace into confined ghost branches, compare them, and keep one (Linux)",
         after_long_help = FORK_HELP
@@ -522,18 +530,18 @@ async fn main() -> Result<ExitCode> {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     }
 
-    if !matches!(
-        command,
+    match &command {
+        #[cfg(windows)]
+        Commands::Service { .. } => {}
         Commands::Update(_)
-            | Commands::Mcp(_)
-            | Commands::Doctor { json: true, .. }
-            | Commands::Privacy(
-                privacy_cli::Command::Status { json: true, .. }
-                    | privacy_cli::Command::List { json: true, .. }
-                    | privacy_cli::Command::Pick { json: true, .. },
-            )
-    ) {
-        update::cli_notice();
+        | Commands::Mcp(_)
+        | Commands::Doctor { json: true, .. }
+        | Commands::Privacy(
+            privacy_cli::Command::Status { json: true, .. }
+            | privacy_cli::Command::List { json: true, .. }
+            | privacy_cli::Command::Pick { json: true, .. },
+        ) => {}
+        _ => update::cli_notice(),
     }
 
     if let Commands::Run(SessionArgs { session, .. })
@@ -546,6 +554,8 @@ async fn main() -> Result<ExitCode> {
     }
 
     match command {
+        #[cfg(windows)]
+        Commands::Service { action } => service::run(action).await?,
         Commands::Update(_) if packaged => {
             anyhow::bail!("{}", update::STORE);
         }
@@ -567,7 +577,8 @@ async fn main() -> Result<ExitCode> {
         },
         Commands::Probe { backend_url } => cmd_probe(backend_url.as_deref()).await?,
         #[cfg(windows)]
-        Commands::Mcp(args) if args.local_worker => mcp::local_worker::run(args.into()).await?,
+        Commands::Mcp(args) => mcp::local_worker::run(args.local_worker, args.into()).await?,
+        #[cfg(not(windows))]
         Commands::Mcp(args) => mcp::run(args.into()).await?,
         Commands::Procedure(command) => procedure::cli::run(command).await?,
         Commands::Run(args) => run_session(args.into()).await?,
