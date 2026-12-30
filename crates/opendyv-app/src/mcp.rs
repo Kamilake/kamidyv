@@ -78,17 +78,20 @@ fn tools() -> Value {
          "inputSchema":none,
          "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}},
         {"name":"skydive_task",
-         "description":"Run one Skydive desktop task. Can control the desktop unless started with --dry-run. Each call is a \
-             new session that remembers nothing, so put everything it needs in the prompt and keep the returned steps, \
-             approvals and failures yourself. Consider separate calls for independent research. On `timeout` or `idle`, \
-             check `notes` and any unsaved `note_draft` for partial working notes, not verified results. \
-             `answer` is what Skydive sent when it ended the task, and the outcome \
-             `replied` means it wrote ink_text and stopped instead: read either to tell a result from a question or a \
-             problem. On Windows, Skydive can switch between all displays. The local user can pause a task, which delays the result. Optional \
-             privacy restrictions can only tighten this session and never weaken local rules or CLI locks.",
+         "description":"Hand one desktop task to Skydive, a highly capable autonomous agent that sees and controls this \
+             desktop (no control under --dry-run). Its limit is short working memory, not ability: it can lose earlier \
+             details during a long task. Give each call one outcome and split longer work across calls. Each call is a \
+             new session, so pass on any earlier results it needs. On Windows, Skydive can switch between displays and \
+             launch elevated applications.\n\n\
+             Read `answer` or `ink_text` before continuing: either can be a result, a question or a problem. After \
+             `timeout` or `idle`, `notes` and `note_draft` hold unverified partial findings. The local user can pause a \
+             task, which delays the result. `privacy` can only add restrictions for this session.",
          "inputSchema":{"type":"object","properties":{
              "prompt":{"type":"string","minLength":1,"maxLength":MAX_EVENT_BYTES,"pattern":r"\S",
-                 "description":format!("The encoded Skydive event must fit in {MAX_EVENT_BYTES} bytes.")},
+                 "description":format!("The outcome you want, any facts Skydive needs but can't find on screen, and what \
+                     to report back. A few sentences are usually enough. Skydive plans the steps and handles ordinary \
+                     dialogs itself. Include limits the user set or that are specific to this task; leave out generic \
+                     warnings and contingency plans. The encoded event must fit in {MAX_EVENT_BYTES} bytes.")},
              "timeout_secs":{"type":"number","exclusiveMinimum":0},
              "trace":{"type":"boolean","description":"Include a bounded timeline of command types and outcomes without input text."},
              "privacy":{"type":"object","properties":privacy_properties,"additionalProperties":false}
